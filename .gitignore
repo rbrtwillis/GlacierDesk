@@ -1,0 +1,9 @@
+.build/
+.build-review/
+.swiftpm/
+.swiftpm-cache/
+DerivedData/
+*.xcuserstate
+*.xcodeproj/xcuserdata/
+dist/
+.DS_Store
