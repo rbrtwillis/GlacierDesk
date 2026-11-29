@@ -61,46 +61,96 @@ struct BulkLegacyRetrievalView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Bulk archive retrieval").font(.headline)
-            Text("Select inventory entries, review the request and size totals, then confirm before Glacier jobs are submitted. AWS charges depend on your account, Region, tier, and retrieval volume.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Bulk archive retrieval").font(.headline)
+                    Text("Select inventory entries, review the request and size totals, then confirm before Glacier jobs are submitted. AWS charges depend on your account, Region, tier, and retrieval volume.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            HStack {
-                Picker("Tier", selection: $tier) {
-                    Text("Standard").tag("Standard")
-                    Text("Bulk").tag("Bulk")
-                    Text("Expedited").tag("Expedited")
-                }.frame(width: 220)
-                Button("Select first 100") { selectedIDs = Set(archives.prefix(100).map(\.id)) }.disabled(busy || archives.isEmpty)
-                Button("Clear selection") { selectedIDs.removeAll() }.disabled(busy || selectedIDs.isEmpty)
-            }
-
-            if archives.isEmpty {
-                Text("Load an inventory to choose archives.").foregroundStyle(.secondary)
-            } else {
-                List(archives) { archive in
-                    Button {
-                        if selectedIDs.contains(archive.id) { selectedIDs.remove(archive.id) }
-                        else if selectedIDs.count < 100 { selectedIDs.insert(archive.id) }
-                        else { message = "Limit each batch to 100 archives. Submit another batch for additional archives." }
-                    } label: {
-                        HStack(alignment: .top, spacing: 9) {
-                            Image(systemName: selectedIDs.contains(archive.id) ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selectedIDs.contains(archive.id) ? GlacierTheme.accent : .secondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(archive.displayName).font(.subheadline.weight(.medium))
-                                Text(archive.id).font(.caption.monospaced()).textSelection(.enabled)
-                                Text(archive.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Size unavailable")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }.contentShape(Rectangle())
+                    HStack {
+                        Picker("Tier", selection: $tier) {
+                            Text("Standard").tag("Standard")
+                            Text("Bulk").tag("Bulk")
+                            Text("Expedited").tag("Expedited")
+                        }.frame(width: 220)
+                        Button("Select first 100") { selectedIDs = Set(archives.prefix(100).map(\.id)) }.disabled(busy || archives.isEmpty)
+                        Button("Clear selection") { selectedIDs.removeAll() }.disabled(busy || selectedIDs.isEmpty)
                     }
-                    .buttonStyle(.plain).disabled(busy)
-                }.frame(minHeight: 150, maxHeight: 280)
-            }
 
+                    if archives.isEmpty {
+                        Text("Load an inventory to choose archives.").foregroundStyle(.secondary)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(archives) { archive in
+                                Button {
+                                    if selectedIDs.contains(archive.id) { selectedIDs.remove(archive.id) }
+                                    else if selectedIDs.count < 100 { selectedIDs.insert(archive.id) }
+                                    else { message = "Limit each batch to 100 archives. Submit another batch for additional archives." }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 9) {
+                                        Image(systemName: selectedIDs.contains(archive.id) ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(selectedIDs.contains(archive.id) ? GlacierTheme.accent : .secondary)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(archive.displayName).font(.subheadline.weight(.medium))
+                                            Text(archive.id).font(.caption.monospaced()).textSelection(.enabled)
+                                            Text(archive.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Size unavailable")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 4)
+                                }
+                                .buttonStyle(.plain).disabled(busy)
+                            }
+                        }
+                    }
+
+                    if !records.isEmpty {
+                        Divider()
+                        HStack {
+                            Text("Bulk retrieval queue").font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button("Refresh jobs") { Task { await refreshJobs() } }.disabled(busy)
+                            Button("Save completed…") { Task { await saveCompletedQueue() } }
+                                .disabled(busy || !pendingRecords.contains { $0.jobID.flatMap { jobs[$0] }?.statusCode == "Succeeded" })
+                        }
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(records) { record in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(record.archiveName).font(.subheadline)
+                                    if let jobID = record.jobID {
+                                        Text("Job ID: \(jobID)").font(.caption.monospaced()).textSelection(.enabled)
+                                        if let job = jobs[jobID] {
+                                            Text("\(job.action ?? "Retrieval") · \(job.statusCode ?? "Unknown")")
+                                                .font(.caption).foregroundStyle(job.statusCode == "Failed" ? .red : .secondary)
+                                        } else { Text(record.state).font(.caption).foregroundStyle(.secondary) }
+                                        if let path = record.savedTo {
+                                            Text("Saved to \(path)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                        } else if jobs[jobID]?.statusCode == "Succeeded" {
+                                            Button("Choose destination…") { saveOne(record) }.disabled(busy)
+                                        }
+                                    } else {
+                                        Text(record.state).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                    if let message { Text(message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                    Link("AWS Glacier pricing", destination: URL(string: "https://aws.amazon.com/s3/pricing/")!)
+                        .font(.caption)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            }
+            Divider()
             HStack {
                 Text("\(selectedIDs.count) selected · \(selectedBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "total size unavailable")")
                     .font(.caption).foregroundStyle(.secondary)
@@ -108,40 +158,9 @@ struct BulkLegacyRetrievalView: View {
                 Button("Review costs and request…") { showingCostReview = true }
                     .disabled(busy || selectedIDs.isEmpty)
             }
-
-            if !records.isEmpty {
-                Divider()
-                HStack {
-                    Text("Bulk retrieval queue").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button("Refresh jobs") { Task { await refreshJobs() } }.disabled(busy)
-                    Button("Save completed…") { Task { await saveCompletedQueue() } }
-                        .disabled(busy || !pendingRecords.contains { $0.jobID.flatMap { jobs[$0] }?.statusCode == "Succeeded" })
-                }
-                ForEach(records) { record in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(record.archiveName).font(.subheadline)
-                        if let jobID = record.jobID {
-                            Text("Job ID: \(jobID)").font(.caption.monospaced()).textSelection(.enabled)
-                            if let job = jobs[jobID] {
-                                Text("\(job.action ?? "Retrieval") · \(job.statusCode ?? "Unknown")")
-                                    .font(.caption).foregroundStyle(job.statusCode == "Failed" ? .red : .secondary)
-                            } else { Text(record.state).font(.caption).foregroundStyle(.secondary) }
-                            if let path = record.savedTo {
-                                Text("Saved to \(path)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            } else if jobs[jobID]?.statusCode == "Succeeded" {
-                                Button("Choose destination…") { saveOne(record) }.disabled(busy)
-                            }
-                        } else {
-                            Text(record.state).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }.padding(.vertical, 3)
-                }
-            }
-            if let message { Text(message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
-            Link("AWS Glacier pricing", destination: URL(string: "https://aws.amazon.com/s3/pricing/")!)
-                .font(.caption)
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
+        .frame(minWidth: 680, minHeight: 560)
         .task { loadRecords(); await refreshJobs() }
         .confirmationDialog("Review bulk Glacier retrieval", isPresented: $showingCostReview, titleVisibility: .visible) {
             Button("I reviewed the charges — request \(selectedArchives.count) jobs") { Task { await submitReviewedBatch() } }

@@ -4,7 +4,9 @@ Notable user-visible changes are recorded here. Add new work under **Unreleased*
 
 ## Unreleased
 
-No changes recorded yet.
+- Unify S3 bucket and legacy Glacier vault navigation in the sidebar with reusable storage sections and resource rows.
+- Simplify profile navigation and make long sidebar, activity, inspector, and workflow screens use a single clear scroll area with persistent actions where needed.
+- Keep profile state and vault loading actions visible and labeled; remove competing nested scroll areas from the sidebar and long-form activity, retrieval, lifecycle, and speed-test views.
 
 ## 0.4.0 — 2026-11-29
 

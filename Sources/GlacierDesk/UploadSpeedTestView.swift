@@ -16,14 +16,21 @@ struct UploadSpeedTestView: View {
     @State private var worker: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("S3 upload speed test").font(.title2.weight(.semibold))
-            Text("Destination: s3://\(bucket)/glacierdesk-throughput-tests/").textSelection(.enabled)
-            Stepper("Test size: \(sizeMiB) MiB", value: $sizeMiB, in: 1...1024).disabled(running)
-            Text("The test uploads a new STANDARD object with a unique name. AWS request, storage and transfer charges may apply. GlacierDesk attempts to delete the test object and its version when done. Cleanup requires read and delete permissions; incomplete multipart uploads may still need cleanup. A temporary file of the selected size is created on this Mac.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("The S3 test includes CLI setup. The separate macOS capacity test uses an Internet test server; compare results as an estimate, not a guarantee of S3 performance.").font(.caption).foregroundStyle(.secondary)
-            if running { ProgressView(value: progress) }
-            if let result { Text(result).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("S3 upload speed test").font(.title2.weight(.semibold))
+                    Text("Destination: s3://\(bucket)/glacierdesk-throughput-tests/").textSelection(.enabled)
+                    Stepper("Test size: \(sizeMiB) MiB", value: $sizeMiB, in: 1...1024).disabled(running)
+                    Text("The test uploads a new STANDARD object with a unique name. AWS request, storage and transfer charges may apply. GlacierDesk attempts to delete the test object and its version when done. Cleanup requires read and delete permissions; incomplete multipart uploads may still need cleanup. A temporary file of the selected size is created on this Mac.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("The S3 test includes CLI setup. The separate macOS capacity test uses an Internet test server; compare results as an estimate, not a guarantee of S3 performance.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if running { ProgressView(value: progress) }
+                    if let result { Text(result).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            }
+            Divider()
             HStack {
                 if running { Button("Cancel test") { worker?.cancel() } }
                 Spacer()
@@ -31,7 +38,8 @@ struct UploadSpeedTestView: View {
                 Button("Network capacity…") { confirmNetwork = true }.disabled(running)
                 Button("Review S3 test…") { confirm = true }.disabled(running)
             }
-        }.padding(20).frame(width: 580)
+            .padding(.horizontal, 20).padding(.vertical, 14)
+        }.frame(width: 580, height: 500)
         .confirmationDialog("Run network capacity test?", isPresented: $confirmNetwork, titleVisibility: .visible) {
             Button("Run upload-only test") { startNetworkTest() }
             Button("Cancel", role: .cancel) {}

@@ -355,11 +355,19 @@ struct ContentView: View {
     @State private var showSpeedTest = false
     @State private var openQueueAfterReview = false
     @State private var queueRetryConfirmation = false
+    @State private var selectedLegacyVault: LegacyVault?
+    @State private var selectedLegacyVaultRegion = "us-east-1"
+    @State private var legacyVaults: [LegacyVault] = []
+    @State private var legacyVaultsLoadedRegion: String?
+    @State private var legacyVaultsBusy = false
+    @State private var legacyVaultsError: String?
 
     @State private var folderScopes: [URL] = []
     @State private var preparingDrop = false
     @State private var dropTargeted = false
     @AppStorage("bucketsExpanded") private var bucketsExpanded = true
+    @AppStorage("legacyVaultsExpanded") private var legacyVaultsExpanded = true
+    @AppStorage("legacyVaultRegion") private var legacyVaultRegion = "us-east-1"
 
     var body: some View {
         NavigationSplitView {
@@ -372,8 +380,17 @@ struct ContentView: View {
                 case "Activity": activityView
                 case "Restores": restoresView
                 case "Vaults":
-                    if let profile = model.connectedProfile, let account = model.identity?.account { LegacyVaultView(profile: profile, accountID: account, externalBusy: $model.isBusy) }
-                    else { EmptyState(title: "Connect to AWS", icon: "link", detail: "Connect a profile to find legacy Glacier vaults.") }
+                    if let profile = model.connectedProfile, let account = model.identity?.account,
+                       let vault = selectedLegacyVault {
+                        let region = selectedLegacyVaultRegion
+                        LegacyVaultDetailView(profile: profile, accountID: account, region: region, vault: vault,
+                                              externalBusy: $model.isBusy) { selectedLegacyVault = nil; selectedSection = "Browse" }
+                    } else if model.identity == nil {
+                        EmptyState(title: "Connect to AWS", icon: "link", detail: "Connect a profile to find legacy Glacier vaults.")
+                    } else {
+                        EmptyState(title: "Choose a legacy vault", icon: "archivebox",
+                                   detail: "Expand Legacy Glacier in the sidebar, choose a Region, then load and select a vault.")
+                    }
                 default: browser
                 }
             }
@@ -383,6 +400,12 @@ struct ContentView: View {
         .toolbar { toolbar }
         .onChange(of: model.selectedBucket?.name) { _ in selectedKeys = [] }
         .onChange(of: model.prefix) { _ in selectedKeys = [] }
+        .onChange(of: model.connectedProfile) { _ in
+            legacyVaults = []; legacyVaultsLoadedRegion = nil; selectedLegacyVault = nil; legacyVaultsError = nil
+        }
+        .onChange(of: legacyVaultRegion) { _ in
+            legacyVaults = []; legacyVaultsLoadedRegion = nil; selectedLegacyVault = nil; legacyVaultsError = nil
+        }
         .onChange(of: selectedKeys) { keys in
             if keys.count == 1, let key = keys.first, let object = model.objects.first(where: { $0.key == key }) { Task { await model.inspect(object) } }
             else { model.selectedObject = nil; model.metadata = nil }
@@ -477,7 +500,14 @@ struct ContentView: View {
             }.padding(.horizontal, 14).padding(.top, 12)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("AWS PROFILE").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 14)
+                HStack {
+                    Text("AWS profile").font(.callout.weight(.semibold))
+                    Spacer()
+                    if model.identity != nil {
+                        Label("Connected", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.medium)).foregroundStyle(.green)
+                    }
+                }.padding(.horizontal, 14)
                 HStack(spacing: 8) {
                     Picker("Profile", selection: $model.selectedProfile) {
                         if model.profiles.isEmpty { Text("No profiles found").tag("") }
@@ -492,14 +522,20 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }.buttonStyle(.borderedProminent).disabled(model.selectedProfile.isEmpty || model.isBusy).padding(.horizontal, 12)
                 if let identity = model.identity {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Account  \(identity.account)").font(.caption.monospaced())
-                        Text(identity.arn).font(.caption2).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
-                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Account \(identity.account)").font(.caption.monospaced())
+                            Text(identity.arn).font(.caption2).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Button { model.disconnect() } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Disconnect from AWS")
+                        .accessibilityLabel("Disconnect from AWS")
+                        .disabled(model.isBusy)
+                    }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                         .padding(.horizontal, 12)
-                    Button("Disconnect") { model.disconnect() }
-                        .disabled(model.isBusy).padding(.horizontal, 12)
                 } else {
                     Text("Confirm the account and principal before browsing or transferring objects.")
                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
@@ -507,42 +543,86 @@ struct ContentView: View {
             }
 
             Divider().padding(.horizontal, 12)
-            List(selection: $selectedSection) {
-                Label("Browse", systemImage: "externaldrive").tag("Browse")
-                Label("Activity", systemImage: "clock.arrow.circlepath").tag("Activity")
-                Label("Restores", systemImage: "archivebox").tag("Restores")
-                Label("Legacy vaults", systemImage: "archivebox.fill").tag("Vaults")
-            }.listStyle(.sidebar).frame(minHeight: 150, maxHeight: 190).disabled(model.isBusy)
+            VStack(spacing: 2) {
+                SidebarNavigationRow(title: "Browse", symbol: "externaldrive", isSelected: selectedSection == "Browse") { selectedSection = "Browse" }
+                SidebarNavigationRow(title: "Activity", symbol: "clock.arrow.circlepath", isSelected: selectedSection == "Activity") { selectedSection = "Activity" }
+                SidebarNavigationRow(title: "Restores", symbol: "archivebox", isSelected: selectedSection == "Restores") { selectedSection = "Restores" }
+            }.padding(.horizontal, 12)
 
-            DisclosureGroup(isExpanded: $bucketsExpanded) {
-                if model.identity == nil {
-                    Text("Connect to load buckets.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
-                } else if model.buckets.isEmpty {
-                    Text("No buckets available.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
-                } else {
-                    ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                StorageSidebarSection(title: "S3 buckets", symbol: "shippingbox.fill",
+                                      summary: model.identity == nil ? "Connect to browse" : "\(model.buckets.count) available",
+                                      isExpanded: $bucketsExpanded, isBusy: model.isBusy) {
+                    if model.identity == nil {
+                        Text("Connect to load buckets.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6).padding(.horizontal, 10)
+                    } else if model.buckets.isEmpty {
+                        Text("No buckets available.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6).padding(.horizontal, 10)
+                    } else {
                         LazyVStack(spacing: 2) {
                             ForEach(model.buckets) { bucket in
-                                Button { selectedSection = "Browse"; Task { await model.openBucket(bucket) } } label: {
-                                    HStack(spacing: 9) {
-                                        Image(systemName: "bucket").foregroundStyle(GlacierTheme.accent)
-                                        Text(bucket.name).lineLimit(nil).fixedSize(horizontal: false, vertical: true).help(bucket.name)
-                                        Spacer()
-                                        if model.selectedBucket?.id == bucket.id { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary) }
-                                    }.font(.callout).padding(.vertical, 7).padding(.horizontal, 8)
-                                        .background(model.selectedBucket?.id == bucket.id ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                                }.buttonStyle(.plain).disabled(model.isBusy)
+                                StorageResourceRow(title: bucket.name, symbol: "bucket",
+                                                   isSelected: model.selectedBucket?.id == bucket.id) {
+                                    selectedSection = "Browse"; Task { await model.openBucket(bucket) }
+                                }.disabled(model.isBusy)
+                            }
+                        }.padding(.leading, 8)
+                    }
+            }
+
+                StorageSidebarSection(title: "Legacy Glacier", symbol: "archivebox.fill",
+                                      summary: legacyVaultsLoadedRegion.map { "\(legacyVaults.count) in \($0)" } ?? "Region-based vaults",
+                                      isExpanded: $legacyVaultsExpanded, isBusy: legacyVaultsBusy) {
+                    if model.identity == nil, !legacyVaultsBusy {
+                        Text("Connect to browse legacy vaults.").font(.caption).foregroundStyle(.secondary)
+                            .padding(.vertical, 6).padding(.horizontal, 10)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Picker("Region", selection: $legacyVaultRegion) {
+                                    ForEach(LegacyVaultRegions.all, id: \.code) { item in
+                                        Text("\(item.name) — \(item.code)").tag(item.code)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity)
+                                .disabled(legacyVaultsBusy || model.identity == nil)
+
+                                Button { Task { await loadLegacyVaults() } } label: {
+                                    Label(legacyVaultsLoadedRegion == legacyVaultRegion ? "Reload" : "Load", systemImage: "arrow.clockwise")
+                                }.buttonStyle(.bordered).controlSize(.small)
+                                .disabled(legacyVaultsBusy || model.connectedProfile == nil)
+                                .help("Load vaults in the selected Region")
+                            }
+
+                            if let legacyVaultsError {
+                                Text(legacyVaultsError).font(.caption2).foregroundStyle(.red).textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                            } else if legacyVaultsLoadedRegion == nil {
+                                Text("Choose a Region, then load its vaults.").font(.caption).foregroundStyle(.secondary)
+                                    .padding(.vertical, 6).padding(.horizontal, 10)
+                            } else if legacyVaults.isEmpty {
+                                Text("No vaults found in this Region.").font(.caption).foregroundStyle(.secondary)
+                                    .padding(.vertical, 6).padding(.horizontal, 10)
+                            } else {
+                                LazyVStack(spacing: 2) {
+                                    ForEach(legacyVaults) { vault in
+                                        StorageResourceRow(title: vault.vaultName,
+                                                           subtitle: "\(vault.numberOfArchives.map(String.init) ?? "—") archives",
+                                                           symbol: "archivebox",
+                                                           isSelected: selectedLegacyVault?.id == vault.id) {
+                                            selectedLegacyVault = vault
+                                            selectedLegacyVaultRegion = legacyVaultsLoadedRegion ?? legacyVaultRegion
+                                            selectedSection = "Vaults"
+                                        }
+                                    }
+                                }
+                                .padding(.leading, 8)
                             }
                         }
-                    }.frame(minHeight: 80, maxHeight: 300)
+                    }
                 }
-            } label: {
-                HStack {
-                    Text("BUCKETS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    Spacer()
-                    if model.isBusy { ProgressView().controlSize(.small) }
-                }.contentShape(Rectangle())
-            }.padding(.horizontal, 14)
+            }
+            .padding(.horizontal, 12)
             Spacer(minLength: 4)
             Text("AWS CLI profile selection is explicit. Choose a vault to manage its archives.")
                 .font(.caption2).foregroundStyle(.tertiary).padding(14)
@@ -550,6 +630,27 @@ struct ContentView: View {
         .frame(minWidth: 250, idealWidth: 320)
         .navigationSplitViewColumnWidth(min: 250, ideal: 320, max: 600)
         .background(GlacierTheme.sidebar)
+    }
+
+    @MainActor private func loadLegacyVaults() async {
+        guard let profile = model.connectedProfile, model.identity != nil else { return }
+        legacyVaultsBusy = true
+        legacyVaultsError = nil
+        legacyVaults = []
+        legacyVaultsLoadedRegion = nil
+        defer { legacyVaultsBusy = false }
+        do {
+            let region = legacyVaultRegion
+            let result = try await AWSService(profile: profile).listLegacyVaults(region: region)
+            guard model.connectedProfile == profile, legacyVaultRegion == region else { return }
+            legacyVaults = result
+            legacyVaultsLoadedRegion = region
+            if let selectedLegacyVault, !result.contains(where: { $0.id == selectedLegacyVault.id }) {
+                self.selectedLegacyVault = nil
+            }
+        } catch {
+            legacyVaultsError = error.localizedDescription
+        }
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
@@ -695,67 +796,69 @@ struct ContentView: View {
     }
 
     private var inspector: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let object = model.selectedObject {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("OBJECT DETAILS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(objectName(object.key)).font(.headline).lineLimit(3).textSelection(.enabled)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let object = model.selectedObject {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("OBJECT DETAILS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(objectName(object.key)).font(.headline).lineLimit(3).textSelection(.enabled)
+                    }
+                    Divider()
+                    detailRow("Key", object.key)
+                    detailRow("Size", formatSize(model.metadata?.contentLength ?? object.size))
+                    detailRow("Storage class", model.metadata?.storageClass ?? object.storageClass ?? "STANDARD")
+                    detailRow("Modified", dateString(model.metadata?.lastModified ?? object.lastModified))
+                    if let restore = model.metadata?.restore { restoreStatus(restore) }
+                    else if isArchive(object.storageClass) {
+                        Text("Archived object").font(.caption.weight(.medium)).padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                        Text("Restore it before downloading. Retrieval charges may apply.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    if isArchive(object.storageClass) {
+                        Picker("Retrieval tier", selection: $model.restoreTier) {
+                            ForEach(availableRestoreTiers(for: model.selectedObject), id: \.self) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.menu)
+                        Button { pendingRestore = object; showRestoreConfirmation = true } label: { Label("Request restore", systemImage: "shippingbox") }
+                            .buttonStyle(.borderedProminent).frame(maxWidth: .infinity).disabled(model.isBusy || isRestorePending(model.metadata?.restore))
+                        Button { Task { await model.inspect(object) } } label: { Label("Refresh restore status", systemImage: "arrow.clockwise") }
+                            .buttonStyle(.bordered).frame(maxWidth: .infinity).disabled(model.isBusy)
+                    }
+                    Button { chooseDownloadDestination(for: object) } label: { Label("Download…", systemImage: "arrow.down.doc") }
+                        .buttonStyle(.bordered).frame(maxWidth: .infinity)
+                        .disabled(model.isBusy || (isArchive(object.storageClass) && !isRestored(model.metadata?.restore)))
+                    Link("S3 Glacier pricing", destination: URL(string: "https://aws.amazon.com/s3/pricing/")!)
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    EmptyState(title: "Select an object", icon: "doc.text.magnifyingglass", detail: "Details and archive actions will appear here.")
                 }
-                Divider()
-                detailRow("Key", object.key)
-                detailRow("Size", formatSize(model.metadata?.contentLength ?? object.size))
-                detailRow("Storage class", model.metadata?.storageClass ?? object.storageClass ?? "STANDARD")
-                detailRow("Modified", dateString(model.metadata?.lastModified ?? object.lastModified))
-                if let restore = model.metadata?.restore { restoreStatus(restore) }
-                else if isArchive(object.storageClass) {
-                    Text("Archived object").font(.caption.weight(.medium)).padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-                    Text("Restore it before downloading. Retrieval charges may apply.").font(.caption).foregroundStyle(.secondary)
-                }
-                Divider()
-                if isArchive(object.storageClass) {
-                    Picker("Retrieval tier", selection: $model.restoreTier) {
-                        ForEach(availableRestoreTiers(for: model.selectedObject), id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu)
-                    Button { pendingRestore = object; showRestoreConfirmation = true } label: { Label("Request restore", systemImage: "shippingbox") }
-                        .buttonStyle(.borderedProminent).frame(maxWidth: .infinity).disabled(model.isBusy || isRestorePending(model.metadata?.restore))
-                    Button { Task { await model.inspect(object) } } label: { Label("Refresh restore status", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.bordered).frame(maxWidth: .infinity).disabled(model.isBusy)
-                }
-                Button { chooseDownloadDestination(for: object) } label: { Label("Download…", systemImage: "arrow.down.doc") }
-                    .buttonStyle(.bordered).frame(maxWidth: .infinity)
-                    .disabled(model.isBusy || (isArchive(object.storageClass) && !isRestored(model.metadata?.restore)))
-                Link("S3 Glacier pricing", destination: URL(string: "https://aws.amazon.com/s3/pricing/")!)
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                EmptyState(title: "Select an object", icon: "doc.text.magnifyingglass", detail: "Details and archive actions will appear here.")
             }
-            Spacer(minLength: 0)
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(16).frame(maxWidth: .infinity, alignment: .topLeading)
+        }
     }
 
     private var activityView: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Activity").font(.title2.weight(.semibold))
-                Spacer()
-                Button("Transfer queue…") { showTransferQueue = true; Task { await model.loadTransferHistory() } }
-            }.padding(20)
-            Divider()
-            if let status = model.transferStatus {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(status).textSelection(.enabled)
-                    if let progress = model.transferProgress { ProgressView(value: progress) }
-                    HStack {
-                        if model.isBusy { Button("Cancel transfer") { model.cancelTransfer() } }
-                        if model.canRetryTransfer { Button("Retry transfer") { model.retryLastTransfer() } }
-                    }
-                }.padding(16)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Activity").font(.title2.weight(.semibold))
+                    Spacer()
+                    Button("Transfer queue…") { showTransferQueue = true; Task { await model.loadTransferHistory() } }
+                }.padding(20)
                 Divider()
-            }
-            if !model.uploadQueue.isEmpty {
-                Text("Upload queue").font(.headline).padding(.horizontal, 20).padding(.top, 12)
-                ScrollView {
+                if let status = model.transferStatus {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(status).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        if let progress = model.transferProgress { ProgressView(value: progress) }
+                        HStack {
+                            if model.isBusy { Button("Cancel transfer") { model.cancelTransfer() } }
+                            if model.canRetryTransfer { Button("Retry transfer") { model.retryLastTransfer() } }
+                        }
+                    }.padding(16)
+                    Divider()
+                }
+                if !model.uploadQueue.isEmpty {
+                    Text("Upload queue").font(.headline).padding(.horizontal, 20).padding(.top, 12)
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(model.uploadQueue) { entry in
                             VStack(alignment: .leading, spacing: 2) {
@@ -764,13 +867,11 @@ struct ContentView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(16)
-                }.frame(maxHeight: 300)
-                Divider()
-            }
-            let savedS3 = model.savedTransfers.filter { $0.kind == .s3Upload }
-            if !savedS3.isEmpty {
-                Text("Saved upload queues").font(.headline).padding(.horizontal, 20).padding(.top, 12)
-                ScrollView {
+                    Divider()
+                }
+                let savedS3 = model.savedTransfers.filter { $0.kind == .s3Upload }
+                if !savedS3.isEmpty {
+                    Text("Saved upload queues").font(.headline).padding(.horizontal, 20).padding(.top, 12)
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(savedS3) { session in
                             VStack(alignment: .leading, spacing: 4) {
@@ -784,14 +885,22 @@ struct ContentView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(16)
-                }.frame(maxHeight: 220)
-                Divider()
-            }
-            if model.activity.isEmpty {
-                EmptyState(title: "No activity yet", icon: "clock.arrow.circlepath", detail: "Uploads, downloads, and restore requests will appear here.")
-            } else {
-                List(model.activity, id: \.self) { item in Label(item, systemImage: "checkmark.circle").padding(.vertical, 5) }.listStyle(.plain)
-            }
+                    Divider()
+                }
+                if model.activity.isEmpty {
+                    EmptyState(title: "No activity yet", icon: "clock.arrow.circlepath", detail: "Uploads, downloads, and restore requests will appear here.")
+                        .padding(20)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(model.activity.enumerated()), id: \.offset) { entry in
+                            Label(entry.element, systemImage: "checkmark.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 5)
+                                .padding(.horizontal, 16)
+                        }
+                    }.padding(.vertical, 12)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

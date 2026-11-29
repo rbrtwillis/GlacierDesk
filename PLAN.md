@@ -16,6 +16,7 @@ The lifecycle workflow previews all rules and checks for intervening changes bef
 - `S3TransferCoordinator` owns S3 folder, single-file, and batch transfer execution. `LegacyUploadCoordinator` owns legacy upload scheduling, per-file work, and uncertain-outcome handling.
 - `S3TransferState` and `LegacyTransferState` own active task lifetime, cancellation or stop requests, retry actions, progress, and current queue presentation data. Views render these observable states and keep only view-specific selection and confirmation state.
 - `DurableTransferQueue` remains the persistence boundary for transfer sessions and item states; its state update API enforces allowed transitions and rejects stale item updates.
+- `StorageSidebarSection` and `StorageResourceRow` provide reusable navigation for S3 buckets, legacy Glacier vaults, and future storage resource types. The sidebar shares one scroll container; long-form workflows keep primary actions visible while their content scrolls.
 
 ## Security and credential handling
 
@@ -37,10 +38,11 @@ The lifecycle workflow previews all rules and checks for intervening changes bef
 - Disk-backed paged folder listings, local inventory snapshots, opt-in capture while the app is open, local upload reconciliation, and protection against replacing newer snapshots with older ones.
 - Active file and part-task counts, confirmed bytes, transfer rates, snapshot/checksum and AWS request timing, an opt-in S3 test with attempted version-aware cleanup, and an opt-in macOS network capacity test.
 - Graceful stop, separate immediate cancellation, explicit retry of eligible files, and reviewed clearing of selected uncertain local records. Simulated concurrency, restart, inventory, and account-scope tests exist; live AWS validation remains outstanding.
+- Unified sidebar navigation for S3 buckets and Region-scoped Glacier vaults, with reusable resource rows, a single sidebar scroll area, and scrollable long-form activity and workflow screens.
 
-## Later S3 interface work
+## Navigation and interface follow-up
 
-- [ ] Revisit the sidebar bucket list when improving the S3 interface. Consider moving bucket navigation into the S3 Browse experience so it does not take space or appear to be loading while working with legacy vaults. Fix loading, empty, error, and collapsed states; keep long bucket names usable and retain access to all buckets. Verify the behavior when switching between S3 and legacy vaults, reconnecting, and resizing the window.
+- [ ] Verify keyboard navigation, VoiceOver labels, contrast, and light/dark appearance across the unified storage sidebar. Review layout at narrow window widths and with long resource names and large vault lists.
 
 ## Legacy vault protection
 
