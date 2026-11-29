@@ -1,4 +1,4 @@
-# GlacierDesk 0.3 visual identity
+# GlacierDesk visual identity
 
 Copyright © 2026 WillisLabs.ai.
 

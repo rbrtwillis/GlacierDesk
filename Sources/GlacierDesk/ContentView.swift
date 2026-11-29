@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -34,17 +35,23 @@ final class GlacierDeskModel: ObservableObject {
     @Published var restoreTier: RestoreTier = .standard
     @Published var connectedProfile: String?
     @Published var restores: [RestoreRecord] = []
-    @Published var transferProgress: Double?
-    @Published var transferStatus: String?
-    @Published var uploadQueue: [QueuedUpload] = []
-    @Published var savedTransfers: [DurableTransferSession] = []
-    private var transferTask: Task<Void, Never>?
-    private var retryTransfer: (() -> Void)?
+    let transfers = S3TransferState()
+    private var transferObservation: AnyCancellable?
+    var transferProgress: Double? { get { transfers.progress } set { transfers.progress = newValue } }
+    var transferStatus: String? { get { transfers.status } set { transfers.status = newValue } }
+    var uploadQueue: [QueuedUpload] { get { transfers.uploadQueue } set { transfers.uploadQueue = newValue } }
+    var savedTransfers: [DurableTransferSession] { get { transfers.savedTransfers } set { transfers.savedTransfers = newValue } }
     @AppStorage("restoreRecords") private var restoreData = Data()
     @AppStorage("uploadThresholdMiB") var uploadThresholdMiB = 64
     @AppStorage("uploadPartSizeMiB") var uploadPartSizeMiB = 16
     @AppStorage("uploadConnections") var uploadConnections = 4
     @AppStorage("legacyParallelFiles") var legacyParallelFiles = 1
+
+    init() {
+        transferObservation = transfers.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
 
     private var service: AWSService? {
         let profile = connectedProfile ?? selectedProfile
@@ -69,16 +76,15 @@ final class GlacierDeskModel: ObservableObject {
         saveRestores()
     }
 
-    func cancelTransfer() { transferTask?.cancel(); transferStatus = "Cancelling…" }
-    func retryLastTransfer() { retryTransfer?() }
-    var canRetryTransfer: Bool { transferTask == nil && retryTransfer != nil }
-    var transferActive: Bool { transferTask != nil }
+    func cancelTransfer() { transfers.cancel() }
+    func retryLastTransfer() { transfers.retry() }
+    var canRetryTransfer: Bool { transfers.canRetry }
+    var transferActive: Bool { transfers.isActive }
     func startUpload(_ url: URL) {
-        guard transferTask == nil else { return }
-        retryTransfer = { [weak self] in self?.startUpload(url) }
-        transferTask = Task {
+        guard !transfers.isActive else { return }
+        transfers.start(retry: { [weak self] in self?.startUpload(url) }) { [self] in
             let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() }; transferTask = nil }
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
             await upload(url)
         }
     }
@@ -95,7 +101,7 @@ final class GlacierDeskModel: ObservableObject {
     }
 
     func startFolderUpload(_ plan: FolderUploadPlan, resuming: (DurableTransferSession, [DurableTransferItem])? = nil) {
-        guard transferTask == nil, !isBusy, let account = identity?.account, connectedProfile == plan.profile,
+        guard !transfers.isActive, !isBusy, let account = identity?.account, connectedProfile == plan.profile,
               (resuming.map { $0.0.accountID == account } ?? (selectedBucket?.name == plan.bucket && prefix == plan.prefix)) else {
             errorMessage = "The selected account or destination changed. Prepare the upload again."
             return
@@ -103,12 +109,12 @@ final class GlacierDeskModel: ObservableObject {
         let access = plan.roots.map { ($0, $0.startAccessingSecurityScopedResource()) }
         let uploadService = AWSService(profile: plan.profile)
         uploadQueue = plan.items.map { QueuedUpload(item: $0) }
-        retryTransfer = nil
+        transfers.clearRetry()
         isBusy = true
-        transferTask = Task { [self] in
+        transfers.start { [self] in
             defer {
                 for (url, granted) in access where granted { url.stopAccessingSecurityScopedResource() }
-                isBusy = false; transferTask = nil
+                isBusy = false
             }
             let queue: DurableTransferQueue
             let session: DurableTransferSession
@@ -146,7 +152,7 @@ final class GlacierDeskModel: ObservableObject {
     }
 
     func resumeS3Transfer(_ session: DurableTransferSession) async {
-        guard transferTask == nil, !isBusy, let profile = connectedProfile, let account = identity?.account,
+        guard !transfers.isActive, !isBusy, let profile = connectedProfile, let account = identity?.account,
               session.kind == .s3Upload, let bucket = session.bucket, let prefix = session.prefix,
               let storage = session.storageClass, let threshold = session.thresholdMiB,
               let partSize = session.partSizeMiB, let connections = session.connections else {
@@ -181,20 +187,21 @@ final class GlacierDeskModel: ObservableObject {
                                         settings: settings, roots: scopes.map(\.0), items: items)
             isBusy = false
             startFolderUpload(plan, resuming: (session, records))
-            handedOff = transferTask != nil
+            handedOff = transfers.isActive
         } catch { errorMessage = "Could not retry saved queue: \(error.localizedDescription)" }
     }
     func startDownload(_ object: AWSObject, to destination: URL) {
-        guard transferTask == nil else { return }
-        retryTransfer = { [weak self] in self?.startDownload(object, to: destination) }
-        transferTask = Task { defer { transferTask = nil }; await download(object, to: destination) }
+        guard !transfers.isActive else { return }
+        transfers.start(retry: { [weak self] in self?.startDownload(object, to: destination) }) { [self] in
+            await download(object, to: destination)
+        }
     }
     func startBatchDownload(_ objects: [AWSObject], to directory: URL) {
-        guard transferTask == nil, let service, let bucket = selectedBucket else { return }
-        retryTransfer = nil
-        transferTask = Task {
+        guard !transfers.isActive, let service, let bucket = selectedBucket else { return }
+        transfers.clearRetry()
+        transfers.start { [self] in
             isBusy = true
-            defer { isBusy = false; transferTask = nil }
+            defer { isBusy = false }
             let result = await S3TransferCoordinator().downloadBatch(objects, bucket: bucket.name, directory: directory,
                 service: service, onProgress: { [self] progress, status in
                     self.transferProgress = progress
@@ -208,7 +215,7 @@ final class GlacierDeskModel: ObservableObject {
     }
 
     func disconnect() {
-        retryTransfer = nil
+        transfers.clearRetry()
         identity = nil; connectedProfile = nil; buckets = []; selectedBucket = nil
         objects = []; prefixes = []; selectedObject = nil; metadata = nil; prefix = ""
     }
@@ -226,7 +233,7 @@ final class GlacierDeskModel: ObservableObject {
 
     func connect() async {
         guard let service else { return }
-        retryTransfer = nil
+        transfers.clearRetry()
         isBusy = true; errorMessage = nil; identity = nil; connectedProfile = nil; buckets = []; selectedBucket = nil
         defer { isBusy = false }
         do {
@@ -240,13 +247,13 @@ final class GlacierDeskModel: ObservableObject {
     }
 
     func openBucket(_ bucket: AWSBucket) async {
-        retryTransfer = nil
+        transfers.clearRetry()
         selectedBucket = bucket; prefix = ""; continuationToken = nil; objects = []; prefixes = []; selectedObject = nil
         await loadPage(reset: true)
     }
 
     func openPrefix(_ value: String) async {
-        retryTransfer = nil
+        transfers.clearRetry()
         prefix = value; continuationToken = nil; objects = []; prefixes = []; selectedObject = nil
         await loadPage(reset: true)
     }
@@ -290,7 +297,7 @@ final class GlacierDeskModel: ObservableObject {
                                      service: service,
                                      progress: { [weak self] value in Task { @MainActor in self?.transferProgress = value } })
             activity.insert("Uploaded \(url.lastPathComponent) to \(bucket.name)", at: 0)
-            transferStatus = "Upload complete"; transferProgress = 1; retryTransfer = nil
+            transferStatus = "Upload complete"; transferProgress = 1; transfers.clearRetry()
             notice = "Upload complete."
             await loadPage(reset: true)
         } catch { transferStatus = Task.isCancelled ? "Upload cancelled; incomplete parts may remain in S3." : "Upload failed: \(error.localizedDescription)" }
@@ -305,7 +312,7 @@ final class GlacierDeskModel: ObservableObject {
             try await S3TransferCoordinator().downloadFile(object, bucket: bucket.name, destination: destination,
                                        service: service,
                                        progress: { [weak self] value in Task { @MainActor in self?.transferProgress = value } })
-            transferStatus = "Download complete"; transferProgress = 1; retryTransfer = nil
+            transferStatus = "Download complete"; transferProgress = 1; transfers.clearRetry()
             activity.insert("Downloaded \(object.key)", at: 0); notice = "Download complete."
         } catch { transferStatus = Task.isCancelled ? "Download cancelled" : "Download failed: \(error.localizedDescription)" }
     }
@@ -348,6 +355,7 @@ struct ContentView: View {
     @State private var showSpeedTest = false
     @State private var openQueueAfterReview = false
     @State private var queueRetryConfirmation = false
+
     @State private var folderScopes: [URL] = []
     @State private var preparingDrop = false
     @State private var dropTargeted = false

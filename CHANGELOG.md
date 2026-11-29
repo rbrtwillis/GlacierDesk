@@ -4,10 +4,18 @@ Notable user-visible changes are recorded here. Add new work under **Unreleased*
 
 ## Unreleased
 
-- Reject invalid durable transfer state changes and stale updates that target missing queue items.
-- Coordinate legacy upload concurrency and stop behavior through a dedicated transfer coordinator.
-- Route S3 folder, single-file, and batch download workflows through a dedicated transfer coordinator.
-- Record the current GlacierDesk development checkpoint for review: S3 and legacy Glacier browsing and transfers, restore and retrieval workflows, local inventory caching, transfer queues, and reviewed legacy archive deletion. Release readiness and broader live AWS validation remain outstanding.
+No changes recorded yet.
+
+## 0.4.0 — 2026-11-29
+
+Validation: all 42 automated tests passed and the optimized release build succeeded. No live AWS integration checks were run for this release.
+
+- Centralize AWS CLI process execution, profile selection, cancellation, progress parsing, and error redaction behind a dedicated command runner.
+- Enforce valid durable transfer state transitions and reject stale updates for missing queue items.
+- Move legacy Glacier upload scheduling, per-file execution, and uncertain-outcome handling into a transfer coordinator.
+- Move S3 folder, single-file, and batch transfer execution into a transfer coordinator.
+- Centralize S3 and legacy transfer task lifetime, cancellation, retry or stop actions, progress, and queue presentation state in observable controllers.
+- Document the development checkpoint, transfer architecture, and remaining release-readiness work.
 
 ## 0.3.0 — 2026-11-11
 

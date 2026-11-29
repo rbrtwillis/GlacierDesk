@@ -71,18 +71,8 @@ struct LegacyVaultDetailView: View {
     @State private var showFolderReview = false
     @State private var preparingDrop = false
     @State private var dropTargeted = false
-    @State private var uploadQueue: [QueuedUpload] = []
-    @State private var queueTask: Task<Void, Never>?
-    @State private var stopRequested = false
+    @StateObject private var transferState = LegacyTransferState()
     @State private var confirmClearUnknown = false
-    @State private var queueProgress: Double = 0
-    @State private var uploadStartedAt: Date?
-    @State private var uploadBytesByItem: [UUID: Int64] = [:]
-    @State private var uploadTimeByItem: [UUID: Date] = [:]
-    @State private var uploadChecksumStart: [UUID: Date] = [:]
-    @State private var uploadStageSummary: [UUID: String] = [:]
-    @State private var activeUploadDetail: String?
-    @State private var activeUploadToken: UUID?
     @State private var preparingFolderUpload = false
     @State private var durableQueue: DurableTransferQueue?
     @State private var durableTransferHistory: [DurableTransferSession] = []
@@ -93,7 +83,6 @@ struct LegacyVaultDetailView: View {
     @State private var deletionPlan: [IndexedGlacierArchive] = []
     @State private var showDeletionReview = false
     @State private var deletionConfirmation = ""
-    @State private var currentQueueIDs: [UUID: UUID] = [:]
     @State private var openQueueAfterReview = false
     @State private var reviewedLegacyRetrySession: DurableTransferSession?
     @State private var reviewedLegacyRetryItems: [DurableTransferItem] = []
@@ -149,9 +138,9 @@ struct LegacyVaultDetailView: View {
                 }
                 Text(dropTargeted ? "Drop to prepare upload" : "Drag files or folders from Finder here to prepare an upload queue.")
                     .font(.caption).foregroundStyle(GlacierTheme.accent)
-                if queueTask != nil {
+                if transferState.isRunning {
                     HStack {
-                        ProgressView(value: queueProgress).frame(maxWidth: 240)
+                        ProgressView(value: transferState.queueProgress).frame(maxWidth: 240)
                         Text("Uploads in progress").font(.caption).foregroundStyle(.secondary)
                         Button("View queue") { showTransferHistory = true }
                     }
@@ -430,29 +419,29 @@ struct LegacyVaultDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Legacy transfer queue").font(.title2.weight(.semibold))
                 if let status { Text(status).textSelection(.enabled) }
-                if queueTask != nil {
-                    ProgressView("Overall queue", value: queueProgress)
-                    if let started = uploadStartedAt {
+                if transferState.isRunning {
+                    ProgressView("Overall queue", value: transferState.queueProgress)
+                    if let started = transferState.uploadStartedAt {
                         TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                            let bytes = uploadBytesByItem.values.reduce(Int64(0), +)
+                            let bytes = transferState.uploadBytesByItem.values.reduce(Int64(0), +)
                             let elapsed = max(1, timeline.date.timeIntervalSince(started))
-                            Text("\(uploadQueue.filter { $0.state.hasPrefix("Uploading") || $0.state.hasPrefix("Preparing") }.count) active files · Confirmed transferred: \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)) · average \(ByteCountFormatter.string(fromByteCount: Int64(Double(bytes) / elapsed), countStyle: .binary))/s · \(Int(elapsed)) s elapsed")
+                            Text("\(transferState.uploadQueue.filter { $0.state.hasPrefix("Uploading") || $0.state.hasPrefix("Preparing") }.count) active files · Confirmed transferred: \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)) · average \(ByteCountFormatter.string(fromByteCount: Int64(Double(bytes) / elapsed), countStyle: .binary))/s · \(Int(elapsed)) s elapsed")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    if let activeUploadDetail { Text(activeUploadDetail).font(.callout).textSelection(.enabled) }
+                    if let activeUploadDetail = transferState.activeUploadDetail { Text(activeUploadDetail).font(.callout).textSelection(.enabled) }
                 }
                 HStack {
-                    Button(stopRequested ? "Stopping…" : "Stop after active files") { stopRequested = true }.disabled(queueTask == nil || stopRequested)
-                    Button("Cancel active now") { queueTask?.cancel() }.disabled(queueTask == nil)
+                    Button(transferState.stopRequested ? "Stopping…" : "Stop after active files") { transferState.stopRequested = true }.disabled(!transferState.isRunning || transferState.stopRequested)
+                    Button("Cancel active now") { transferState.cancelActiveFiles() }.disabled(!transferState.isRunning)
                     Button("Resume…") { Task { await prepareResume() } }
-                        .disabled(busy || queueTask != nil || clearingPendingQueue || !hasResumableItems)
+                        .disabled(busy || transferState.isRunning || clearingPendingQueue || !hasResumableItems)
                     Button(selectedQueueItems.isEmpty ? "Cancel all pending" : "Cancel selected pending") { Task { await editQueue(clear: false) } }
                         .disabled(clearingPendingQueue)
                     Button(selectedQueueItems.isEmpty ? "Clear finished" : "Clear selected finished") { Task { await editQueue(clear: true) } }
-                        .disabled(clearingPendingQueue || queueTask != nil)
+                        .disabled(clearingPendingQueue || transferState.isRunning)
                     Button("Clear selected uncertain…") { confirmClearUnknown = true }
-                        .disabled(queueTask != nil || clearingPendingQueue || !durableTransferHistory.flatMap(\.items).contains { $0.state == .outcomeUnknown && selectedQueueItems.contains($0.id) })
+                        .disabled(transferState.isRunning || clearingPendingQueue || !durableTransferHistory.flatMap(\.items).contains { $0.state == .outcomeUnknown && selectedQueueItems.contains($0.id) })
                     Spacer()
                 }
                 Text("Select items below to act on individual files; with nothing selected, actions apply to all eligible files. Clear removes completed, failed, and cancelled items; uncertain results remain for inspection.")
@@ -460,11 +449,11 @@ struct LegacyVaultDetailView: View {
                 Text("A result marked outcome unknown may have created an archive in AWS. Inspect the vault before taking any further action. Resume starts eligible files again after review; multipart parts do not resume. Uncertain uploads cannot be retried safely without inspection.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 List {
-                    if !uploadQueue.isEmpty {
+                    if !transferState.uploadQueue.isEmpty {
                         Section("Current queue") {
-                            ForEach(uploadQueue) { item in
+                            ForEach(transferState.uploadQueue) { item in
                                 HStack(alignment: .top) {
-                                    if let recordID = currentQueueIDs[item.id] {
+                                    if let recordID = transferState.currentQueueIDs[item.id] {
                                         Toggle("Select \(item.item.key)", isOn: Binding(get: { selectedQueueItems.contains(recordID) }, set: { selected in if selected { selectedQueueItems.insert(recordID) } else { selectedQueueItems.remove(recordID) } }))
                                             .labelsHidden().toggleStyle(.checkbox)
                                     }
@@ -480,7 +469,7 @@ struct LegacyVaultDetailView: View {
                         Section("\(session.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(session.region ?? "Region unknown") · \(session.vault ?? "Vault unknown")") {
                             if session.kind == .legacyArchiveUpload && session.profile == profile && session.accountID == accountID {
                                 Button("Review safe pending items…") { Task { await prepareLegacyRetryReview(session) } }
-                                    .disabled(busy || queueTask != nil)
+                                    .disabled(busy || transferState.isRunning)
                             }
                             ForEach(session.items) { item in
                                 HStack(alignment: .top) {
@@ -852,7 +841,7 @@ struct LegacyVaultDetailView: View {
     }
 
     @MainActor private func startFolderUpload(_ plan: FolderUploadPlan) async {
-        guard !busy, !preparingFolderUpload, queueTask == nil else { status = "The vault is busy. Prepare the upload again."; return }
+        guard !busy, !preparingFolderUpload, !transferState.isRunning else { status = "The vault is busy. Prepare the upload again."; return }
         preparingFolderUpload = true
         busy = true
         defer { preparingFolderUpload = false }
@@ -885,14 +874,14 @@ struct LegacyVaultDetailView: View {
             return
         }
         durableQueue = queue
-        uploadQueue = plan.items.map { QueuedUpload(item: $0) }
-        currentQueueIDs = Dictionary(uniqueKeysWithValues: zip(uploadQueue.map(\.id), session.items.map(\.id)))
-        queueProgress = 0; stopRequested = false
+        transferState.uploadQueue = plan.items.map { QueuedUpload(item: $0) }
+        transferState.currentQueueIDs = Dictionary(uniqueKeysWithValues: zip(transferState.uploadQueue.map(\.id), session.items.map(\.id)))
+        transferState.queueProgress = 0; transferState.stopRequested = false
         await refreshTransferHistory()
-        queueTask = Task { @MainActor in
+        transferState.start {
             defer {
                 for (url, granted) in access where granted { url.stopAccessingSecurityScopedResource() }
-                busy = false; queueTask = nil; activeUploadToken = nil; activeUploadDetail = nil
+                busy = false; transferState.activeUploadToken = nil; transferState.activeUploadDetail = nil
             }
             let completed = await runParallelLegacy(items: plan.items, records: session.items, sessionID: sessionID, settings: plan.settings, queue: queue, service: uploadService)
             await refreshTransferHistory()
@@ -929,7 +918,7 @@ struct LegacyVaultDetailView: View {
         let eligibleSessions = durableTransferHistory.filter { session in
             session.items.contains { item in (item.state == .queued || item.state == .failed) && (selectedQueueItems.isEmpty || selectedQueueItems.contains(item.id)) }
         }
-        let currentIDs = Set(currentQueueIDs.values)
+        let currentIDs = Set(transferState.currentQueueIDs.values)
         let session = eligibleSessions.last(where: { $0.items.contains { currentIDs.contains($0.id) } }) ?? eligibleSessions.last
         guard let session else { status = "No eligible pending or failed files to resume."; return }
         if !selectedQueueItems.isEmpty && eligibleSessions.count > 1 {
@@ -950,7 +939,7 @@ struct LegacyVaultDetailView: View {
     }
 
     @MainActor private func prepareLegacyRetryReview(_ session: DurableTransferSession) async {
-        guard !busy, queueTask == nil, session.kind == .legacyArchiveUpload,
+        guard !busy, !transferState.isRunning, session.kind == .legacyArchiveUpload,
               session.profile == profile, session.accountID == accountID,
               session.vault == vault.vaultName, session.region == region else {
             status = "This saved queue does not match the current profile, account, Region, and vault."
@@ -976,7 +965,7 @@ struct LegacyVaultDetailView: View {
     }
 
     @MainActor private func retryLegacyFolderItems(_ reviewedSession: DurableTransferSession) async {
-        guard !busy, queueTask == nil, reviewedSession.kind == .legacyArchiveUpload,
+        guard !busy, !transferState.isRunning, reviewedSession.kind == .legacyArchiveUpload,
               reviewedSession.profile == profile, reviewedSession.accountID == accountID,
               reviewedSession.vault == vault.vaultName, reviewedSession.region == region else {
             clearLegacyRetryReview()
@@ -1022,14 +1011,14 @@ struct LegacyVaultDetailView: View {
             var settings = UploadSettings()
             settings.thresholdMiB = threshold; settings.partSizeMiB = partSize; settings.connections = connections
             let uploadService = service
-            uploadQueue = items.map { QueuedUpload(item: $0) }
-            currentQueueIDs = Dictionary(uniqueKeysWithValues: zip(uploadQueue.map(\.id), records.map(\.id)))
-            queueProgress = 0; stopRequested = false
+            transferState.uploadQueue = items.map { QueuedUpload(item: $0) }
+            transferState.currentQueueIDs = Dictionary(uniqueKeysWithValues: zip(transferState.uploadQueue.map(\.id), records.map(\.id)))
+            transferState.queueProgress = 0; transferState.stopRequested = false
             clearLegacyRetryReview()
-            queueTask = Task { @MainActor in
+            transferState.start {
                 defer {
                     for (url, active) in scopes where active { url.stopAccessingSecurityScopedResource() }
-                    busy = false; queueTask = nil; activeUploadToken = nil; activeUploadDetail = nil
+                    busy = false; transferState.activeUploadToken = nil; transferState.activeUploadDetail = nil
                 }
                 let completed = await runParallelLegacy(items: items, records: records, sessionID: reviewedSession.id, settings: settings, queue: queue, service: uploadService)
                 await refreshTransferHistory()
@@ -1047,18 +1036,18 @@ struct LegacyVaultDetailView: View {
     @MainActor private func runParallelLegacy(items: [FolderUploadItem], records: [DurableTransferItem], sessionID: UUID,
                                                settings: UploadSettings, queue: DurableTransferQueue, service: AWSService) async -> Int {
         let limit = min(16, max(1, legacyParallelFiles)), total = items.count
-        uploadStartedAt = Date(); uploadBytesByItem = [:]; uploadTimeByItem = [:]; uploadChecksumStart = [:]; uploadStageSummary = [:]
+        transferState.uploadStartedAt = Date(); transferState.uploadBytesByItem = [:]; transferState.uploadTimeByItem = [:]; transferState.uploadChecksumStart = [:]; transferState.uploadStageSummary = [:]
         status = "Uploading up to \(limit) files at once · up to \(settings.connections) multipart requests per file"
         let coordinator = LegacyUploadCoordinator(sessionID: sessionID, settings: settings, queue: queue,
                                                    service: service, vault: vault.vaultName, region: region)
         let result = await coordinator.run(total: total, concurrency: limit,
-            isStopRequested: { stopRequested },
+            isStopRequested: { transferState.stopRequested },
             operation: { index in
                 await coordinator.upload(index: index, item: items[index], record: records[index],
                                          onEvent: { event in handleLegacyUploadEvent(event) })
             },
             onProgress: { finished, total, succeeded, failures in
-                queueProgress = Double(finished) / Double(max(1, total))
+                transferState.queueProgress = Double(finished) / Double(max(1, total))
                 status = "\(finished) of \(total) processed · \(succeeded) uploaded · \(failures) failed or cancelled"
             })
         switch result.stopReason {
@@ -1073,38 +1062,38 @@ struct LegacyVaultDetailView: View {
     @MainActor private func handleLegacyUploadEvent(_ event: LegacyUploadEvent) {
         switch event {
         case let .itemState(index, text):
-            guard uploadQueue.indices.contains(index) else { return }
-            uploadQueue[index].state = text
+            guard transferState.uploadQueue.indices.contains(index) else { return }
+            transferState.uploadQueue[index].state = text
         case let .started(itemID, date):
-            uploadTimeByItem[itemID] = date
+            transferState.uploadTimeByItem[itemID] = date
         case let .serviceStatus(index, itemID, update, startedAt):
-            guard uploadQueue.indices.contains(index), uploadQueue[index].id == itemID,
-                  uploadQueue[index].state.hasPrefix("Uploading") else { return }
+            guard transferState.uploadQueue.indices.contains(index), transferState.uploadQueue[index].id == itemID,
+                  transferState.uploadQueue[index].state.hasPrefix("Uploading") else { return }
             if case .preparing = update {
                 let snapshotTime = Date().timeIntervalSince(startedAt)
-                uploadChecksumStart[itemID] = Date()
-                uploadStageSummary[itemID] = "snapshot \(String(format: "%.1f", snapshotTime))s"
-            } else if let checksumStart = uploadChecksumStart.removeValue(forKey: itemID) {
+                transferState.uploadChecksumStart[itemID] = Date()
+                transferState.uploadStageSummary[itemID] = "snapshot \(String(format: "%.1f", snapshotTime))s"
+            } else if let checksumStart = transferState.uploadChecksumStart.removeValue(forKey: itemID) {
                 let hashTime = Date().timeIntervalSince(checksumStart)
-                uploadStageSummary[itemID, default: ""] += " · checksum \(String(format: "%.1f", hashTime))s"
+                transferState.uploadStageSummary[itemID, default: ""] += " · checksum \(String(format: "%.1f", hashTime))s"
             }
-            if case let .multipart(_, _, _, _, bytes, _, _) = update { uploadBytesByItem[itemID] = bytes }
+            if case let .multipart(_, _, _, _, bytes, _, _) = update { transferState.uploadBytesByItem[itemID] = bytes }
             let elapsed = max(1, Date().timeIntervalSince(startedAt))
-            let bytes = uploadBytesByItem[itemID] ?? 0
-            uploadQueue[index].state = "Uploading · " + Self.describeUpload(update) + " · avg \(ByteCountFormatter.string(fromByteCount: Int64(Double(bytes) / elapsed), countStyle: .binary))/s (including preparation) · " + (uploadStageSummary[itemID] ?? "")
+            let bytes = transferState.uploadBytesByItem[itemID] ?? 0
+            transferState.uploadQueue[index].state = "Uploading · " + Self.describeUpload(update) + " · avg \(ByteCountFormatter.string(fromByteCount: Int64(Double(bytes) / elapsed), countStyle: .binary))/s (including preparation) · " + (transferState.uploadStageSummary[itemID] ?? "")
         case let .completed(index, itemID, archiveID, bytes):
-            guard uploadQueue.indices.contains(index), uploadQueue[index].id == itemID else { return }
-            uploadBytesByItem[itemID] = bytes
-            saveUpload(id: archiveID, filename: uploadQueue[index].item.key)
-            uploadQueue[index].state = "Complete · Archive ID: \(archiveID)"
+            guard transferState.uploadQueue.indices.contains(index), transferState.uploadQueue[index].id == itemID else { return }
+            transferState.uploadBytesByItem[itemID] = bytes
+            saveUpload(id: archiveID, filename: transferState.uploadQueue[index].item.key)
+            transferState.uploadQueue[index].state = "Complete · Archive ID: \(archiveID)"
         case let .failed(index, text):
-            guard uploadQueue.indices.contains(index) else { return }
-            uploadQueue[index].state = text
+            guard transferState.uploadQueue.indices.contains(index) else { return }
+            transferState.uploadQueue[index].state = text
         }
     }
 
     @MainActor private func clearSelectedUnknown() async {
-        guard queueTask == nil, !clearingPendingQueue, !selectedQueueItems.isEmpty else { return }
+        guard !transferState.isRunning, !clearingPendingQueue, !selectedQueueItems.isEmpty else { return }
         clearingPendingQueue = true
         defer { clearingPendingQueue = false }
         do {
@@ -1116,17 +1105,17 @@ struct LegacyVaultDetailView: View {
     }
 
     @MainActor private func editQueue(clear: Bool) async {
-        guard !clearingPendingQueue, !clear || queueTask == nil else { return }
+        guard !clearingPendingQueue, !clear || !transferState.isRunning else { return }
         clearingPendingQueue = true
         defer { clearingPendingQueue = false }
         do {
             let queue = try getDurableTransferQueue()
             let count = try await queue.editLegacyQueue(profile: profile, accountID: accountID, region: region, vault: vault.vaultName, selected: selectedQueueItems, clear: clear)
-            if clear { uploadQueue.removeAll(); selectedQueueItems.removeAll() }
+            if clear { transferState.uploadQueue.removeAll(); selectedQueueItems.removeAll() }
             await refreshTransferHistory()
             if !clear {
                 let cancelledTargets = Set(durableTransferHistory.flatMap(\.items).filter { $0.state == .cancelled }.map(\.target))
-                for index in uploadQueue.indices where uploadQueue[index].state == "Queued" && cancelledTargets.contains(uploadQueue[index].item.key) { uploadQueue[index].state = "Cancelled" }
+                for index in transferState.uploadQueue.indices where transferState.uploadQueue[index].state == "Queued" && cancelledTargets.contains(transferState.uploadQueue[index].item.key) { transferState.uploadQueue[index].state = "Cancelled" }
             }
             status = clear ? "Cleared \(count) finished items; uncertain uploads remain in history." : "Cancelled \(count) pending items. Active transfers continue."
         } catch { status = "Could not update the queue: \(error.localizedDescription)" }

@@ -1,8 +1,8 @@
-# GlacierDesk 0.3
+# GlacierDesk 0.4
 
 A native macOS app for browsing, uploading, restoring, and downloading Amazon S3 objects, with a focus on S3 Glacier storage classes.
 
-Version 0.3 is an early SwiftUI development checkpoint (the app bundle reports `0.3.0`). It uses the AWS CLI and existing AWS profiles. See [CHANGELOG.md](CHANGELOG.md) for release history, [PLAN.md](PLAN.md) for limitations and next milestones, and [DESIGN.md](DESIGN.md) for the visual identity.
+Version 0.4.0 is a SwiftUI macOS development release. It uses the AWS CLI and existing AWS profiles. See [CHANGELOG.md](CHANGELOG.md) for release history, [PLAN.md](PLAN.md) for limitations and next milestones, and [DESIGN.md](DESIGN.md) for the visual identity.
 
 ## What's included
 
@@ -14,6 +14,8 @@ Version 0.3 is an early SwiftUI development checkpoint (the app bundle reports `
 - Legacy Amazon Glacier vault listing, inventory browsing, archive retrieval jobs, verified downloads, multipart file and folder uploads, and reviewed archive deletion.
 - Automatic refresh of in-progress legacy jobs while a vault is open, optional completion notifications, a locally indexed inventory browser, bulk retrieval, and a read-only migration comparison.
 - An in-app Help window and collapsible bucket list.
+
+Transfer execution is separated from the browsing views: `AWSCLICommandRunner` owns AWS subprocess handling, `AWSService` owns S3 and Glacier operations, and the transfer coordinators own queue execution and recovery decisions. Observable transfer-state controllers own active task, cancellation, retry, progress, and queue display state.
 
 This version does not support S3 object deletion, resumable multipart parts across restarts, or automatic discovery of S3 restore requests made outside the app. S3 restore requests use a three-day temporary copy. Basic legacy vault uploads and deletions have been confirmed by the user against a live vault; broader end-to-end validation and accessibility review remain outstanding.
 

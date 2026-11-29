@@ -1,14 +1,21 @@
-# GlacierDesk 0.3 status and roadmap
+# GlacierDesk 0.4 status and roadmap
 
 Copyright © 2026 WillisLabs.ai. Licensed under the Apache License, Version 2.0.
 
 ## Current checkpoint
 
-GlacierDesk 0.3 is a native SwiftUI macOS development build for S3 objects, including Glacier storage classes. It uses an installed AWS CLI v2 with explicitly selected shared profiles, displays the STS identity, and supports bucket and prefix browsing, file and folder uploads, individual and batch downloads, Glacier restores, and an opt-in incomplete-upload lifecycle rule. It also lists legacy Glacier vaults by Region and supports asynchronous inventory and retrieval jobs, account-scoped local inventory indexing, verified downloads, and file and folder uploads with multipart support. The user has confirmed basic uploads and deletions against a live legacy vault; broader live-vault and end-to-end validation remains outstanding.
+GlacierDesk 0.4.0 is a native SwiftUI macOS development build for S3 objects, including Glacier storage classes. It uses an installed AWS CLI v2 with explicitly selected shared profiles, displays the STS identity, and supports bucket and prefix browsing, file and folder uploads, individual and batch downloads, Glacier restores, and an opt-in incomplete-upload lifecycle rule. It also lists legacy Glacier vaults by Region and supports asynchronous inventory and retrieval jobs, account-scoped local inventory indexing, verified downloads, and file and folder uploads with multipart support. The user has confirmed basic uploads and deletions against a live legacy vault; broader live-vault and end-to-end validation remains outstanding.
 
 Uploads have configurable multipart settings. Folder queue records persist across restarts and eligible files can be explicitly retried after reconnecting the original account; retries restart files rather than resuming uploaded parts. Unknown legacy upload outcomes require manual inspection. Downloads use a temporary destination before replacing the final file. Restore requests made by the app are stored locally and refreshed for the matching account and profile while the app runs; the current restore duration is three days.
 
 The lifecycle workflow previews all rules and checks for intervening changes before writing. S3 replaces the full configuration without an atomic compare-and-swap, so a concurrent update after that check can still be overwritten. The current implementation requires the connected account to own the bucket.
+
+## Application boundaries
+
+- `AWSCLICommandRunner` owns AWS CLI process creation, explicit profile selection, cancellation, progress parsing, and diagnostic redaction. `AWSService` owns S3 and legacy Glacier requests.
+- `S3TransferCoordinator` owns S3 folder, single-file, and batch transfer execution. `LegacyUploadCoordinator` owns legacy upload scheduling, per-file work, and uncertain-outcome handling.
+- `S3TransferState` and `LegacyTransferState` own active task lifetime, cancellation or stop requests, retry actions, progress, and current queue presentation data. Views render these observable states and keep only view-specific selection and confirmation state.
+- `DurableTransferQueue` remains the persistence boundary for transfer sessions and item states; its state update API enforces allowed transitions and rejects stale item updates.
 
 ## Security and credential handling
 
@@ -47,7 +54,7 @@ The lifecycle workflow previews all rules and checks for intervening changes bef
 - [ ] Complete security, dependency, and secret-scanning reviews; verify CI, accessibility, and light/dark appearance.
 - [ ] Complete code signing, notarization, and a distribution process.
 
-Use a dedicated test account and bucket with narrowly scoped permissions and an explicit budget. Verify a complete upload → restore → download flow and file integrity before treating 0.3 as production-ready.
+Use a dedicated test account and bucket with narrowly scoped permissions and an explicit budget. Verify a complete upload → restore → download flow and file integrity before treating 0.4.0 as production-ready.
 
 ## Ownership and project
 
