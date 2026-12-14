@@ -17,6 +17,19 @@ Version 0.4.0 is a SwiftUI macOS development release. It uses the AWS CLI and ex
 
 Transfer execution is separated from the browsing views: `AWSCLICommandRunner` owns AWS subprocess handling, `AWSService` owns S3 and Glacier operations, and the transfer coordinators own queue execution and recovery decisions. Observable transfer-state controllers own active task, cancellation, retry, progress, and queue display state.
 
+## Architecture map
+
+| Area | Main files |
+|---|---|
+| App entry point and shared styling | [`GlacierDeskApp.swift`](Sources/GlacierDesk/GlacierDeskApp.swift), [`GlacierTheme.swift`](Sources/GlacierDesk/GlacierTheme.swift) |
+| S3 browser and app state/actions | [`ContentView.swift`](Sources/GlacierDesk/ContentView.swift), [`GlacierDeskModel.swift`](Sources/GlacierDesk/GlacierDeskModel.swift), [`StorageSidebarComponents.swift`](Sources/GlacierDesk/StorageSidebarComponents.swift) |
+| AWS CLI process boundary and S3/Glacier commands | [`AWSCLICommandRunner.swift`](Sources/GlacierDesk/AWSCLICommandRunner.swift), [`AWSService.swift`](Sources/GlacierDesk/AWSService.swift) |
+| Transfer planning, execution, state, and durable recovery | [`FolderUpload.swift`](Sources/GlacierDesk/FolderUpload.swift), [`S3TransferCoordinator.swift`](Sources/GlacierDesk/S3TransferCoordinator.swift), [`LegacyUploadCoordinator.swift`](Sources/GlacierDesk/LegacyUploadCoordinator.swift), [`S3TransferState.swift`](Sources/GlacierDesk/S3TransferState.swift), [`LegacyTransferState.swift`](Sources/GlacierDesk/LegacyTransferState.swift), [`DurableTransferQueue.swift`](Sources/GlacierDesk/DurableTransferQueue.swift) |
+| Legacy vault UI, inventory indexing, and capture | [`LegacyVaultDetailView.swift`](Sources/GlacierDesk/LegacyVaultDetailView.swift), [`InventoryIndex.swift`](Sources/GlacierDesk/InventoryIndex.swift), [`StreamingInventory.swift`](Sources/GlacierDesk/StreamingInventory.swift), [`InventoryCaptureCoordinator.swift`](Sources/GlacierDesk/InventoryCaptureCoordinator.swift) |
+| Focused unit tests and CI | [`Tests/GlacierDeskTests`](Tests/GlacierDeskTests), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+
+The Swift package target is defined in [`Package.swift`](Package.swift). Views should coordinate presentation, while AWS process handling, command behavior, transfer policies, and durable persistence stay in their dedicated layers.
+
 This version does not support S3 object deletion, resumable multipart parts across restarts, or automatic discovery of S3 restore requests made outside the app. S3 restore requests use a three-day temporary copy. Basic legacy vault uploads and deletions have been confirmed by the user against a live vault; broader end-to-end validation and accessibility review remain outstanding.
 
 To upload a folder, open an S3 bucket and prefix, or open a legacy Glacier vault, then drag files or folders from Finder into the main view. Review the destinations and charges before starting the queue. S3 preserves the folder path in the object key and can replace existing objects. Legacy Glacier stores each file as a separate archive; the relative path becomes the archive description, where non-ASCII characters are replaced. Empty folders and symbolic links are skipped; zero-byte legacy archives are not supported. Legacy vaults can upload 1–16 files at once, with a separate per-file parallel request limit for multipart uploads. S3 folder queues currently upload files sequentially. Legacy part sizes are rounded up to a supported power of two and may be increased for very large files.
