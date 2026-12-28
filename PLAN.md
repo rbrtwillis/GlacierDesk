@@ -2,31 +2,25 @@
 
 Copyright © 2026 WillisLabs.ai. Licensed under the Apache License, Version 2.0.
 
-## December 12, 2026 build — proposed 0.4.1
+## December 27, 2026 — 0.4.1 local build
 
-The December 11 engineering review covered commit `50f1173`. All 42 local tests passed. Only the symbolic-link copy behavior was independently reproduced. The review did not exercise the UI or live AWS.
+The December engineering review’s eight reliability items are implemented. Local regression tests cover these paths with temporary files, injected failures and fake CLI executables.
 
-### Fix first
+- [x] HIGH-01 / MED-05 — Capture the single-file source and destination at review, check settings and account on retry, and submit a private snapshot.
+- [x] HIGH-02 — Keep the accepted Glacier archive ID available when queue completion fails. Stop scheduling and exclude the claimed item from retry.
+- [x] HIGH-03 — Write a private regular configuration file without modifying the original symlink target.
+- [x] MED-01 — Ignore stale inspection results and gate restore requests on current metadata.
+- [x] MED-02 — Bound CLI operations and escalate cancellation after two seconds.
+- [x] MED-03 — Preserve the S3 persistence warning when recording an upload error fails.
+- [x] MED-04 — Reject size or timestamp changes detected during snapshot creation.
 
-- [ ] HIGH-01 — Route single-file S3 uploads and retries through the folder uploader’s identity checks and private snapshots. Replace a reviewed source before upload and verify the CLI never receives the replacement.
-- [ ] HIGH-02 — Preserve and show the Glacier archive ID when AWS succeeds but the queue write fails. Inject a failed completion write and verify the user can copy the ID and the app prevents duplicate retries.
-- [ ] HIGH-03 — Write AWS configuration contents to a private regular file. Test a symlinked source config and verify the original contents and permissions stay unchanged.
-
-### Additional reliability checks
-
-- [ ] MED-01 — Complete two object inspections out of order and verify only the current selection updates restore status and actions.
-- [ ] MED-02 — Add operation-specific timeouts and bounded cancellation. Test a fake CLI that ignores interrupts.
-- [ ] MED-03 — Fail the S3 queue write while recording an upload error. Verify the queue stops and the persistence warning remains visible.
-- [ ] MED-04 — Modify a source during snapshot creation and verify the app rejects an inconsistent copy before submission.
-- [ ] MED-05 — Preserve the reviewed file identity, destination and settings on single-file retry. Require fresh review if they change.
-
-Add regression tests for each fix and run `swift test`. Use local fixtures and a fake CLI unless a dedicated AWS test environment is specifically authorized. Record completed fixes under Unreleased in CHANGELOG.md.
+Manual UI validation of the copyable archive ID and restore actions, and live AWS checks, remain outstanding.
 
 Later milestones proposed in the review include separating browsing and vault controllers and unifying transfer recovery for 0.5.0, then validating scale, accessibility, AWS integration and distribution for 0.6.0.
 
 ## Current checkpoint
 
-GlacierDesk 0.4.0 is a native SwiftUI macOS development build for S3 objects, including Glacier storage classes. It uses an installed AWS CLI v2 with explicitly selected shared profiles, displays the STS identity, and supports bucket and prefix browsing, file and folder uploads, individual and batch downloads, Glacier restores, and an opt-in incomplete-upload lifecycle rule. It also lists legacy Glacier vaults by Region and supports asynchronous inventory and retrieval jobs, account-scoped local inventory indexing, verified downloads, and file and folder uploads with multipart support. The user has confirmed basic uploads and deletions against a live legacy vault; broader live-vault and end-to-end validation remains outstanding.
+GlacierDesk 0.4.1 is a native SwiftUI macOS development build for S3 objects, including Glacier storage classes. It uses an installed AWS CLI v2 with explicitly selected shared profiles, displays the STS identity, and supports bucket and prefix browsing, file and folder uploads, individual and batch downloads, Glacier restores, and an opt-in incomplete-upload lifecycle rule. It also lists legacy Glacier vaults by Region and supports asynchronous inventory and retrieval jobs, account-scoped local inventory indexing, verified downloads, and file and folder uploads with multipart support. The user has confirmed basic uploads and deletions against a live legacy vault; broader live-vault and end-to-end validation remains outstanding.
 
 Uploads have configurable multipart settings. Folder queue records persist across restarts and eligible files can be explicitly retried after reconnecting the original account; retries restart files rather than resuming uploaded parts. Unknown legacy upload outcomes require manual inspection. Downloads use a temporary destination before replacing the final file. Restore requests made by the app are stored locally and refreshed for the matching account and profile while the app runs; the current restore duration is three days.
 
@@ -78,7 +72,7 @@ The lifecycle workflow previews all rules and checks for intervening changes bef
 - [ ] Complete security, dependency, and secret-scanning reviews; verify CI, accessibility, and light/dark appearance.
 - [ ] Complete code signing, notarization, and a distribution process.
 
-Use a dedicated test account and bucket with narrowly scoped permissions and an explicit budget. Verify a complete upload → restore → download flow and file integrity before treating 0.4.0 as production-ready.
+Use a dedicated test account and bucket with narrowly scoped permissions and an explicit budget. Verify a complete upload → restore → download flow and file integrity before treating 0.4.1 as production-ready.
 
 ## Ownership and project
 

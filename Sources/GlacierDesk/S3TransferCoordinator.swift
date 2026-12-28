@@ -21,10 +21,17 @@ enum S3FolderUploadEvent {
 
 /// Owns S3 folder transfer execution while the model owns app presentation and session setup.
 @MainActor struct S3TransferCoordinator {
-    func uploadFile(_ file: URL, bucket: String, key: String, storageClass: String,
+    func uploadFile(_ item: FolderUploadItem, bucket: String, account: String, storageClass: String,
                     settings: UploadSettings, service: AWSService,
                     progress: @escaping @Sendable (Double) -> Void) async throws {
-        try await service.upload(fileURL: file, bucket: bucket, key: key, storageClass: storageClass,
+        let snapshot = try await item.snapshot()
+        defer { try? FileManager.default.removeItem(at: snapshot.deletingLastPathComponent()) }
+        let current = try await service.identity()
+        guard current.account == account else {
+            throw DurableTransferQueueError.accountMismatch(expected: account, actual: current.account)
+        }
+        try Task.checkCancellation()
+        try await service.upload(fileURL: snapshot, bucket: bucket, key: item.key, storageClass: storageClass,
                                  settings: settings, progress: progress)
     }
 
@@ -99,6 +106,7 @@ enum S3FolderUploadEvent {
                     try await queue.updateItem(sessionID: session.id, itemID: records[index].id,
                                                state: state, detail: error.localizedDescription)
                 } catch {
+                    persistenceFailed = true
                     onEvent(.status("Queue persistence failed. Stop and inspect AWS before retrying: \(error.localizedDescription)"))
                     failed += 1
                     break
@@ -113,7 +121,7 @@ enum S3FolderUploadEvent {
             }
         }
 
-        if Task.isCancelled {
+        if Task.isCancelled && !persistenceFailed {
             for index in plan.items.indices where index < records.count {
                 // Pending UI rows remain clearly marked; durable state stays queued for review/resume.
                 if index >= succeeded + failed { onEvent(.itemState(index: index, text: "Cancelled")) }

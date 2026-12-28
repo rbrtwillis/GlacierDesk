@@ -6,6 +6,20 @@ struct UploadFileIdentity: Equatable, Sendable {
     let inode: ino_t
 }
 
+struct UploadRevision: Equatable, Sendable {
+    let size, modified, modifiedNS, changed, changedNS: Int64
+
+    init(_ fd: Int32) throws {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw FolderUploadError.message("Cannot verify upload source.") }
+        size = info.st_size
+        modified = Int64(info.st_mtimespec.tv_sec)
+        modifiedNS = Int64(info.st_mtimespec.tv_nsec)
+        changed = Int64(info.st_ctimespec.tv_sec)
+        changedNS = Int64(info.st_ctimespec.tv_nsec)
+    }
+}
+
 struct FolderUploadItem: Identifiable, Sendable {
     let id = UUID()
     let file: URL
@@ -15,26 +29,44 @@ struct FolderUploadItem: Identifiable, Sendable {
     let rootIdentity: UploadFileIdentity?
     let fileIdentity: UploadFileIdentity
 
+    var reviewedRevision: UploadRevision?
+
+    static func single(_ file: URL, prefix: String) throws -> Self {
+        let opened = try openUploadSource(root: file, components: [])
+        defer { Darwin.close(opened.fd) }
+        return Self(file: file, key: prefix + file.lastPathComponent, root: file, components: [],
+                    rootIdentity: nil, fileIdentity: opened.fileIdentity, reviewedRevision: try UploadRevision(opened.fd))
+    }
+
     func snapshot() async throws -> URL {
         let worker = Task.detached(priority: .utility) { try snapshotSynchronously() }
         return try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
     }
 
-    private func snapshotSynchronously() throws -> URL {
+    func snapshotSynchronously(afterWrite: (() throws -> Void)? = nil) throws -> URL {
         try Task.checkCancellation()
         let opened = try openUploadSource(root: root, components: components, expectedRoot: rootIdentity, expectedFile: fileIdentity)
         let input = FileHandle(fileDescriptor: opened.fd, closeOnDealloc: true)
         defer { try? input.close() }
+        let before = try UploadRevision(opened.fd)
+        if let reviewedRevision, before != reviewedRevision {
+            throw FolderUploadError.message("The source changed. Review the file again.")
+        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
-            let target = directory.appendingPathComponent("data")
+            let target = directory.appendingPathComponent(file.lastPathComponent)
             guard FileManager.default.createFile(atPath: target.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw FolderUploadError.message("Could not create a private upload snapshot.") }
             let output = try FileHandle(forWritingTo: target)
             defer { try? output.close() }
             while let bytes = try input.read(upToCount: 1_048_576), !bytes.isEmpty {
                 try Task.checkCancellation()
                 try output.write(contentsOf: bytes)
+                try afterWrite?()
+            }
+            try output.synchronize()
+            guard try UploadRevision(opened.fd) == before, try output.offset() == UInt64(before.size) else {
+                throw FolderUploadError.message("Source changed during snapshot. Review the file again.")
             }
             return target
         } catch {

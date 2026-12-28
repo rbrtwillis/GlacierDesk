@@ -13,7 +13,7 @@ enum LegacyUploadEvent {
     case itemState(index: Int, text: String)
     case started(itemID: UUID, at: Date)
     case serviceStatus(index: Int, itemID: UUID, status: LegacyUploadStatus, startedAt: Date)
-    case completed(index: Int, itemID: UUID, archiveID: String, bytes: Int64)
+    case completed(index: Int, itemID: UUID, archiveID: String, bytes: Int64, persisted: Bool)
     case failed(index: Int, text: String)
 }
 
@@ -69,10 +69,11 @@ enum LegacyUploadEvent {
                 status: { update in
                     Task { @MainActor in onEvent(.serviceStatus(index: index, itemID: item.id, status: update, startedAt: startedAt)) }
                 })
-            try await queue.updateItem(sessionID: sessionID, itemID: record.id, state: .completed, detail: "Archive ID: \(archiveID)")
             let bytes = ((try? FileManager.default.attributesOfItem(atPath: snapshot.path)[.size]) as? NSNumber)?.int64Value ?? 0
-            onEvent(.completed(index: index, itemID: item.id, archiveID: archiveID, bytes: bytes))
-            return (true, false)
+            return await recordCompletion(index: index, itemID: item.id, archiveID: archiveID, bytes: bytes,
+                                          onEvent: onEvent) {
+                try await queue.updateItem(sessionID: sessionID, itemID: record.id, state: .completed, detail: "Archive ID: \(archiveID)")
+            }
         } catch {
             let state: DurableTransferItem.State = submitted ? .outcomeUnknown : .failed
             let detail = submitted
@@ -87,6 +88,17 @@ enum LegacyUploadEvent {
             onEvent(.failed(index: index, text: detail))
             return (false, submitted)
         }
+    }
+
+    // A failed write leaves the claimed row in progress, excluded from retry.
+    func recordCompletion(index: Int, itemID: UUID, archiveID: String, bytes: Int64,
+                          onEvent: @MainActor (LegacyUploadEvent) -> Void,
+                          persist: () async throws -> Void) async -> (success: Bool, uncertain: Bool) {
+        let persisted: Bool
+        do { try await persist(); persisted = true }
+        catch { persisted = false }
+        onEvent(.completed(index: index, itemID: itemID, archiveID: archiveID, bytes: bytes, persisted: persisted))
+        return (true, !persisted)
     }
 
     func run(total: Int, concurrency: Int, isStopRequested: @escaping @MainActor () -> Bool,

@@ -4,6 +4,13 @@ Notable user-visible changes are recorded here. Add new work under **Unreleased*
 
 ## Unreleased
 
+## 0.4.1 — 2026-12-27
+
+- Pin single-file S3 uploads and retries to the reviewed source, account, destination and settings. Upload private snapshots and reject source changes during copying.
+- Isolate upload settings from symlinked AWS configuration files.
+- Preserve accepted Glacier archive IDs when completion writes fail and stop scheduling on queue persistence errors.
+- Ignore stale object details and wait for current metadata before enabling restore requests.
+- Set operation-specific AWS CLI deadlines and stop unresponsive commands after a cancellation grace period.
 - Unify S3 bucket and legacy Glacier vault navigation in the sidebar with reusable storage sections and resource rows.
 - Simplify profile navigation and make long sidebar, activity, inspector, and workflow screens use a single clear scroll area with persistent actions where needed.
 - Keep profile state and vault loading actions visible and labeled; remove competing nested scroll areas from the sidebar and long-form activity, retrieval, lifecycle, and speed-test views.

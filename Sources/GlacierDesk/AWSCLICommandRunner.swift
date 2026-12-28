@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct CommandResult: Sendable {
     let stdout: String
@@ -15,8 +16,16 @@ final class AWSCLICommandRunner: @unchecked Sendable {
         self.profile = profile
     }
 
+    static func deadline(for arguments: [String]) -> TimeInterval {
+        if arguments.first == "configure" { return 30 }
+        if arguments.starts(with: ["s3", "cp"]) { return 86400 }
+        if arguments.first == "glacier", arguments.count > 1,
+           ["get-job-output", "upload-archive", "upload-multipart-part"].contains(arguments[1]) { return 86400 }
+        return 300
+    }
+
     func run(_ arguments: [String], environmentOverrides: [String: String] = [:],
-             progress: (@Sendable (Double) -> Void)? = nil) async throws -> CommandResult {
+             timeout: TimeInterval? = nil, progress: (@Sendable (Double) -> Void)? = nil) async throws -> CommandResult {
         var command = ["--profile", profile, "--no-cli-pager", "--output", "json"] + arguments
         // `configure list-profiles` does not accept output formatting options.
         if arguments.first == "configure" { command = arguments }
@@ -41,12 +50,14 @@ final class AWSCLICommandRunner: @unchecked Sendable {
                 do { try process.run() }
                 catch { throw AWSServiceError.launchFailed(error.localizedDescription) }
                 control.started(process)
+                let limit = timeout ?? Self.deadline(for: arguments)
+                let timer = DispatchWorkItem { control.cancel(timeout: true) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + limit, execute: timer)
+                defer { timer.cancel() }
                 let outputTask = Task.detached {
                     var output = Data()
                     var progressBuffer = ""
-                    while true {
-                        let data = stdout.fileHandleForReading.availableData
-                        if data.isEmpty { break }
+                    try await Self.drain(stdout, control: control) { data in
                         if let progress {
                             progressBuffer += String(decoding: data, as: UTF8.self)
                             if let value = Self.progressFraction(progressBuffer) { progress(value) }
@@ -55,11 +66,24 @@ final class AWSCLICommandRunner: @unchecked Sendable {
                     }
                     return output
                 }
-                let errorTask = Task.detached { stderr.fileHandleForReading.readDataToEndOfFile() }
+                let errorTask = Task.detached {
+                    var errors = Data()
+                    try await Self.drain(stderr, control: control) { chunk in
+                        errors.append(chunk.prefix(max(0, 65536 - errors.count)))
+                    }
+                    return errors
+                }
                 process.waitUntilExit()
                 control.finished()
-                let out = await outputTask.value
-                let err = await errorTask.value
+                timer.cancel()
+                let output = await outputTask.result
+                let errors = await errorTask.result
+                if control.didTimeOut {
+                    throw AWSServiceError.commandFailed("AWS CLI timed out. Verify the AWS outcome before retrying.")
+                }
+                if control.wasCancelled { throw CancellationError() }
+                let out = try output.get()
+                let err = try errors.get()
                 guard process.terminationStatus == 0 else {
                     let message = String(data: err, encoding: .utf8) ?? "AWS CLI command failed."
                     throw AWSServiceError.commandFailed(Self.redact(message).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -69,6 +93,25 @@ final class AWSCLICommandRunner: @unchecked Sendable {
             try Task.checkCancellation()
             return result
         }, onCancel: { control.cancel() })
+    }
+
+    // A credential helper or child can inherit a pipe and outlive the CLI.
+    private static func drain(_ pipe: Pipe, control: ProcessControl, consume: (Data) -> Void) async throws {
+        let handle = pipe.fileHandleForReading
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw POSIXError(.EIO) }
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while !control.wasCancelled {
+            let finished = control.hasFinished
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count > 0 { consume(Data(buffer.prefix(count))) }
+            else if count == 0 { return }
+            else if errno == EAGAIN {
+                if finished { return }
+                try await Task.sleep(for: .milliseconds(15))
+            } else if errno != EINTR { throw POSIXError(.EIO) }
+        }
     }
 
     private static func progressFraction(_ text: String) -> Double? {
@@ -96,7 +139,40 @@ private final class ProcessControl: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false
-    func started(_ process: Process) { lock.lock(); self.process = process; let stop = cancelled; lock.unlock(); if stop { process.interrupt() } }
-    func finished() { lock.lock(); process = nil; lock.unlock() }
-    func cancel() { lock.lock(); cancelled = true; let running = process; lock.unlock(); if let running, running.isRunning { running.interrupt() } }
+    private var timedOut = false
+    private var done = false
+    var didTimeOut: Bool { lock.withLock { timedOut } }
+    var wasCancelled: Bool { lock.withLock { cancelled } }
+    var hasFinished: Bool { lock.withLock { done } }
+
+    func started(_ process: Process) {
+        lock.withLock {
+            self.process = process
+            if cancelled { stop(process) }
+        }
+    }
+
+    func finished() {
+        lock.withLock { done = true; process = nil }
+    }
+
+    func cancel(timeout: Bool = false) {
+        lock.withLock {
+            guard !done, !cancelled else { return }
+            cancelled = true
+            timedOut = timeout
+            if let process { stop(process) }
+        }
+    }
+
+    private func stop(_ process: Process) {
+        guard process.isRunning else { return }
+        process.interrupt()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.lock.withLock {
+                if self.process === process, process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+            }
+        }
+    }
 }

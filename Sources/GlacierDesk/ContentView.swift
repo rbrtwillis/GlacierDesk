@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var model = GlacierDeskModel()
     @State private var showUpload = false
-    @State private var pendingUploadURL: URL?
+    @State private var pendingUpload: ReviewedUpload?
     @State private var uploadURLAccess = false
     @State private var pendingRestore: AWSObject?
     @State private var showUploadConfirmation = false
@@ -111,28 +111,37 @@ struct ContentView: View {
         .fileImporter(isPresented: $showUpload, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 uploadURLAccess = url.startAccessingSecurityScopedResource()
-                pendingUploadURL = url
-                showUploadConfirmation = true
+                do {
+                    pendingUpload = try model.reviewUpload(url)
+                    showUploadConfirmation = true
+                } catch {
+                    if uploadURLAccess { url.stopAccessingSecurityScopedResource() }
+                    uploadURLAccess = false
+                    model.errorMessage = error.localizedDescription
+                }
             } else if case .failure(let error) = result { model.errorMessage = error.localizedDescription }
         }
         .alert("GlacierDesk", isPresented: alertShown) {
             Button("OK", role: .cancel) { model.errorMessage = nil; model.notice = nil }
         } message: { Text(model.errorMessage ?? model.notice ?? "") }
         .confirmationDialog("Upload to S3?", isPresented: $showUploadConfirmation, titleVisibility: .visible) {
-            Button("Upload \(pendingUploadURL?.lastPathComponent ?? "file")") {
-                guard let url = pendingUploadURL else { return }
-                model.startUpload(url)
+            Button("Upload \(pendingUpload?.item.file.lastPathComponent ?? "file")") {
+                guard let plan = pendingUpload else { return }
+                let url = plan.item.file
+                model.startUpload(plan)
                 if uploadURLAccess { url.stopAccessingSecurityScopedResource() }
                 uploadURLAccess = false
-                pendingUploadURL = nil
+                pendingUpload = nil
             }
             Button("Cancel", role: .cancel) {
-                if let url = pendingUploadURL, uploadURLAccess { url.stopAccessingSecurityScopedResource() }
+                if let url = pendingUpload?.item.file, uploadURLAccess { url.stopAccessingSecurityScopedResource() }
                 uploadURLAccess = false
-                pendingUploadURL = nil
+                pendingUpload = nil
             }
         } message: {
-            Text("If this key already exists, S3 will replace it. Storage and request charges may apply. Review the selected storage class before continuing.")
+            if let plan = pendingUpload {
+                Text("s3://\(plan.bucket)/\(plan.item.key) · \(plan.storageClass) · \(plan.profile) (\(plan.account))\nAn existing key may be replaced. Storage and request charges may apply.")
+            }
         }
         .confirmationDialog("Request archive restore?", isPresented: $showRestoreConfirmation, titleVisibility: .visible) {
             Button("Request \(model.restoreTier.rawValue) restore") {
@@ -487,7 +496,7 @@ struct ContentView: View {
                             ForEach(availableRestoreTiers(for: model.selectedObject), id: \.self) { Text($0.rawValue).tag($0) }
                         }.pickerStyle(.menu)
                         Button { pendingRestore = object; showRestoreConfirmation = true } label: { Label("Request restore", systemImage: "shippingbox") }
-                            .buttonStyle(.borderedProminent).frame(maxWidth: .infinity).disabled(model.isBusy || isRestorePending(model.metadata?.restore))
+                            .buttonStyle(.borderedProminent).frame(maxWidth: .infinity).disabled(model.isBusy || model.metadata == nil || isRestorePending(model.metadata?.restore))
                         Button { Task { await model.inspect(object) } } label: { Label("Refresh restore status", systemImage: "arrow.clockwise") }
                             .buttonStyle(.bordered).frame(maxWidth: .infinity).disabled(model.isBusy)
                     }

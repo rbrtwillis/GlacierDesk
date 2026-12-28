@@ -1,6 +1,12 @@
 import Combine
 import SwiftUI
 
+struct ReviewedUpload {
+    let item: FolderUploadItem
+    let profile, account, bucket, prefix, storageClass: String
+    let settings: UploadSettings
+}
+
 struct RestoreRecord: Codable, Identifiable {
     var id = UUID()
     var profile: String
@@ -23,7 +29,10 @@ final class GlacierDeskModel: ObservableObject {
     @Published var prefix = ""
     @Published var continuationToken: String?
     @Published var canLoadMore = false
-    @Published var selectedObject: AWSObject?
+    private var inspectionID = UUID()
+    @Published var selectedObject: AWSObject? {
+        didSet { inspectionID = UUID(); metadata = nil }
+    }
     @Published var metadata: AWSObjectMetadata?
     @Published var isBusy = false
     @Published var errorMessage: String?
@@ -78,14 +87,39 @@ final class GlacierDeskModel: ObservableObject {
     func retryLastTransfer() { transfers.retry() }
     var canRetryTransfer: Bool { transfers.canRetry }
     var transferActive: Bool { transfers.isActive }
-    func startUpload(_ url: URL) {
-        guard !transfers.isActive else { return }
-        transfers.start(retry: { [weak self] in self?.startUpload(url) }) { [self] in
-            let access = url.startAccessingSecurityScopedResource()
+    private var uploadSettings: UploadSettings {
+        var settings = UploadSettings()
+        settings.thresholdMiB = uploadThresholdMiB
+        settings.partSizeMiB = uploadPartSizeMiB
+        settings.connections = uploadConnections
+        return settings
+    }
+
+    func reviewUpload(_ url: URL) throws -> ReviewedUpload {
+        guard let profile = connectedProfile, let account = identity?.account, let bucket = selectedBucket else {
+            throw FolderUploadError.message("Connect a profile and select a bucket first.")
+        }
+        try uploadSettings.validate()
+        return ReviewedUpload(item: try .single(url, prefix: prefix), profile: profile, account: account,
+                              bucket: bucket.name, prefix: prefix, storageClass: storageClass, settings: uploadSettings)
+    }
+
+    func startUpload(_ plan: ReviewedUpload) {
+        guard !transfers.isActive, !isBusy else { return }
+        guard connectedProfile == plan.profile, identity?.account == plan.account, selectedBucket?.name == plan.bucket,
+              prefix == plan.prefix, storageClass == plan.storageClass, uploadSettings == plan.settings else {
+            transfers.clearRetry()
+            errorMessage = "Account, destination or settings changed. Review the upload again."
+            return
+        }
+        let url = plan.item.file
+        let access = url.startAccessingSecurityScopedResource()
+        transfers.start(retry: { [weak self] in self?.startUpload(plan) }) { [self] in
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            await upload(url)
+            await upload(plan)
         }
     }
+
     private func transferStore() throws -> DurableTransferQueue {
         guard let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw DurableTransferQueueError.database("Application Support directory is unavailable.")
@@ -273,28 +307,31 @@ final class GlacierDeskModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func inspect(_ object: AWSObject) async {
-        selectedObject = object; metadata = nil
+    func inspect(_ object: AWSObject, fetch: (() async throws -> AWSObjectMetadata)? = nil) async {
+        selectedObject = object
+        let request = inspectionID
         guard let service, let bucket = selectedBucket else { return }
-        do { metadata = try await service.headObject(bucket: bucket.name, key: object.key) }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            let result: AWSObjectMetadata
+            if let fetch { result = try await fetch() }
+            else { result = try await service.headObject(bucket: bucket.name, key: object.key) }
+            if request == inspectionID { metadata = result }
+        } catch {
+            if request == inspectionID { errorMessage = error.localizedDescription }
+        }
     }
 
-    func upload(_ url: URL) async {
-        guard let service, let bucket = selectedBucket else { return }
+    private func upload(_ plan: ReviewedUpload) async {
+        let url = plan.item.file
         isBusy = true
         transferStatus = "Uploading \(url.lastPathComponent)"; transferProgress = 0
         defer { isBusy = false }
         do {
-            var settings = UploadSettings()
-            settings.thresholdMiB = uploadThresholdMiB
-            settings.partSizeMiB = uploadPartSizeMiB
-            settings.connections = uploadConnections
-            try await S3TransferCoordinator().uploadFile(url, bucket: bucket.name,
-                                     key: prefix + url.lastPathComponent, storageClass: storageClass, settings: settings,
-                                     service: service,
+            try await S3TransferCoordinator().uploadFile(plan.item, bucket: plan.bucket, account: plan.account,
+                                     storageClass: plan.storageClass, settings: plan.settings,
+                                     service: AWSService(profile: plan.profile),
                                      progress: { [weak self] value in Task { @MainActor in self?.transferProgress = value } })
-            activity.insert("Uploaded \(url.lastPathComponent) to \(bucket.name)", at: 0)
+            activity.insert("Uploaded \(url.lastPathComponent) to \(plan.bucket)", at: 0)
             transferStatus = "Upload complete"; transferProgress = 1; transfers.clearRetry()
             notice = "Upload complete."
             await loadPage(reset: true)
@@ -328,7 +365,7 @@ final class GlacierDeskModel: ObservableObject {
             }
             activity.insert("Restore requested for \(object.key) (\(restoreTier.rawValue))", at: 0)
             notice = "Restore request submitted. Refresh object details to check its status. AWS retrieval and temporary-copy charges may apply."
-            await inspect(object)
+            if selectedBucket?.name == bucket.name, selectedObject?.key == object.key { await inspect(object) }
         } catch { errorMessage = error.localizedDescription }
     }
 }

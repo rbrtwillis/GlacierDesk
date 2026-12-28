@@ -1053,7 +1053,7 @@ struct LegacyVaultDetailView: View {
         switch result.stopReason {
         case .cancelled: status = "Transfers stopped. Pending files remain queued; review uncertain results."
         case .requested: status = "Stopped after active files finished. Pending files remain queued for Resume."
-        case .uncertainOutcome: status = "Queue stopped after an uncertain upload. Review its result before retrying; pending files remain queued."
+        case .uncertainOutcome: status = "Queue stopped. Check the affected row for an uncertain result or unsaved completion. Do not retry accepted archives."
         case .finished: status = "Queue finished: \(result.succeeded) uploaded, \(result.failed) failed or cancelled."
         }
         return result.succeeded
@@ -1081,11 +1081,12 @@ struct LegacyVaultDetailView: View {
             let elapsed = max(1, Date().timeIntervalSince(startedAt))
             let bytes = transferState.uploadBytesByItem[itemID] ?? 0
             transferState.uploadQueue[index].state = "Uploading · " + Self.describeUpload(update) + " · avg \(ByteCountFormatter.string(fromByteCount: Int64(Double(bytes) / elapsed), countStyle: .binary))/s (including preparation) · " + (transferState.uploadStageSummary[itemID] ?? "")
-        case let .completed(index, itemID, archiveID, bytes):
+        case let .completed(index, itemID, archiveID, bytes, persisted):
             guard transferState.uploadQueue.indices.contains(index), transferState.uploadQueue[index].id == itemID else { return }
             transferState.uploadBytesByItem[itemID] = bytes
             saveUpload(id: archiveID, filename: transferState.uploadQueue[index].item.key)
-            transferState.uploadQueue[index].state = "Complete · Archive ID: \(archiveID)"
+            let message = persisted ? "Complete" : "AWS accepted the archive. Queue save failed. Copy this ID and do not retry"
+            transferState.uploadQueue[index].state = "\(message) · Archive ID: \(archiveID)"
         case let .failed(index, text):
             guard transferState.uploadQueue.indices.contains(index) else { return }
             transferState.uploadQueue[index].state = text

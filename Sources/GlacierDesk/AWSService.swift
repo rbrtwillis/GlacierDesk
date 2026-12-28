@@ -256,6 +256,14 @@ public struct AWSService: Sendable {
         _ = try await run(args)
     }
 
+    static func prepareConfig(from original: URL, at config: URL) throws {
+        let contents: Data
+        do { contents = try Data(contentsOf: original) }
+        catch CocoaError.fileReadNoSuchFile { contents = Data() }
+        try contents.write(to: config, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+    }
+
     public func upload(fileURL: URL, bucket: String, key: String,
                        storageClass: String = "STANDARD", settings: UploadSettings = .init(), progress: (@Sendable (Double) -> Void)? = nil) async throws {
         try settings.validate()
@@ -264,12 +272,7 @@ public struct AWSService: Sendable {
         defer { try? FileManager.default.removeItem(at: directory) }
         let config = directory.appendingPathComponent("config")
         let original = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".aws/config")
-        if FileManager.default.fileExists(atPath: original.path) {
-            try FileManager.default.copyItem(at: original, to: config)
-        } else {
-            try Data().write(to: config, options: .atomic)
-        }
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+        try Self.prepareConfig(from: original, at: config)
         let overrides = ["AWS_CONFIG_FILE": config.path]
         for (name, value) in [("multipart_threshold", settings.thresholdMiB), ("multipart_chunksize", settings.partSizeMiB), ("max_concurrent_requests", settings.connections)] {
             let configured = name == "max_concurrent_requests" ? "\(value)" : "\(value * 1_048_576)"
@@ -329,7 +332,7 @@ public struct AWSService: Sendable {
     }
 }
 
-public struct UploadSettings: Sendable {
+public struct UploadSettings: Sendable, Equatable {
     public init() {}
     public var thresholdMiB = 64
     public var partSizeMiB = 16
